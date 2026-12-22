@@ -1867,8 +1867,8 @@ fn derive_temporal_colocated_mvs(
     // Bi-prediction: choose based on DiffPicCount heuristic.
     // Check if any reference in any list has POC > current POC.
     let mut check_diffpicount = 0;
-    for j in 0..2 {
-        for &ref_poc in &slice_params.ref_pic_list_pocs[j] {
+    for list_pocs in &slice_params.ref_pic_list_pocs {
+        for &ref_poc in list_pocs {
             if ref_poc > curr_poc {
                 check_diffpicount += 1;
                 break;
