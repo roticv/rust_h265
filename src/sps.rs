@@ -394,6 +394,42 @@ pub struct Sps {
     pub sps_max_latency_increase_plus1: u32,
     /// `sps_range_extension()` flags (spec 7.3.2.2.2); all false when absent.
     pub range: SpsRangeExtension,
+    /// Colour description from the VUI (unspecified when absent).
+    pub color: ColorInfo,
+}
+
+/// How to interpret a picture's samples as colours: the VUI's
+/// `video_full_range_flag` and colour description (spec E.3.1).
+///
+/// The codes are those of ITU-T H.273, which containers (`colr` boxes) and
+/// other codecs use too. 2 means unspecified, also when the stream has no
+/// colour description; a container's description, if any, applies then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ColorInfo {
+    /// Samples use the full range (0-255 in 8 bits) instead of the limited
+    /// one (luma 16-235, chroma 16-240).
+    pub full_range: bool,
+    /// `colour_primaries`: 1 is BT.709, 9 BT.2020, 12 Display P3.
+    pub primaries: u8,
+    /// `transfer_characteristics`: 1 is BT.709, 16 PQ (SMPTE ST 2084), 18
+    /// HLG. [`HdrMetadata::preferred_transfer`](crate::HdrMetadata::preferred_transfer),
+    /// when set, is the one to use instead.
+    pub transfer: u8,
+    /// `matrix_coeffs`: 0 is RGB (planes in G, B, R order), 1 BT.709, 6
+    /// BT.601, 9 BT.2020 non-constant luminance.
+    pub matrix: u8,
+}
+
+impl Default for ColorInfo {
+    fn default() -> Self {
+        Self {
+            full_range: false,
+            primaries: 2,
+            transfer: 2,
+            matrix: 2,
+        }
+    }
 }
 
 /// Coding-tool flags of `sps_range_extension()` (spec 7.4.3.2.2).
@@ -566,14 +602,17 @@ pub fn peek_sps_id(rbsp: &[u8]) -> Option<u32> {
     r.read_ue().ok()
 }
 
-/// Skip `vui_parameters()` (spec E.2.1) and read `sps_range_extension()`.
+/// Read the colour description of `vui_parameters()` (spec E.2.1) into
+/// `color`, which keeps it if a later field fails to parse, and
+/// `sps_range_extension()`.
 /// The screen content coding extension is rejected as `Unsupported`.
 fn parse_vui_and_extensions(
     r: &mut BitstreamReader,
     max_sub_layers_minus1: u8,
+    color: &mut ColorInfo,
 ) -> Result<SpsRangeExtension, DecodeError> {
     if r.read_bit()? == 1 {
-        skip_vui(r, max_sub_layers_minus1)?;
+        parse_vui(r, max_sub_layers_minus1, color)?;
     }
     let mut ext = SpsRangeExtension::default();
     if r.read_bit()? == 0 {
@@ -606,8 +645,13 @@ fn parse_vui_and_extensions(
     Ok(ext)
 }
 
-/// Skip `vui_parameters()` (spec E.2.1).
-fn skip_vui(r: &mut BitstreamReader, max_sub_layers_minus1: u8) -> Result<(), DecodeError> {
+/// Read `vui_parameters()` (spec E.2.1), keeping only the colour
+/// description.
+fn parse_vui(
+    r: &mut BitstreamReader,
+    max_sub_layers_minus1: u8,
+    color: &mut ColorInfo,
+) -> Result<(), DecodeError> {
     if r.read_bit()? == 1 {
         // aspect_ratio_idc; EXTENDED_SAR adds sar_width / sar_height.
         if r.read_bits(8)? == 255 {
@@ -619,11 +663,12 @@ fn skip_vui(r: &mut BitstreamReader, max_sub_layers_minus1: u8) -> Result<(), De
         r.read_bit()?; // overscan_appropriate_flag
     }
     if r.read_bit()? == 1 {
-        // video_format, video_full_range_flag
-        r.read_bits(4)?;
+        r.read_bits(3)?; // video_format
+        color.full_range = r.read_bit()? == 1;
         if r.read_bit()? == 1 {
-            // colour_primaries, transfer_characteristics, matrix_coeffs
-            r.read_bits(24)?;
+            color.primaries = r.read_bits(8)? as u8;
+            color.transfer = r.read_bits(8)? as u8;
+            color.matrix = r.read_bits(8)? as u8;
         }
     }
     if r.read_bit()? == 1 {
@@ -1017,7 +1062,8 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps, DecodeError> {
     // VUI, then the SPS extensions (spec 7.3.2.2.1). Only the range
     // extension's tool flags matter: coding tools this decoder does not
     // implement are rejected instead of being silently ignored.
-    let range = match parse_vui_and_extensions(&mut r, sps_max_sub_layers_minus1) {
+    let mut color = ColorInfo::default();
+    let range = match parse_vui_and_extensions(&mut r, sps_max_sub_layers_minus1, &mut color) {
         Ok(range) => range,
         // A Main, Main 10 or Main Still Picture SPS cannot enable extension
         // tools, so a VUI this parser cannot follow is harmless there. For
@@ -1078,6 +1124,7 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps, DecodeError> {
         sps_max_num_reorder_pics,
         sps_max_latency_increase_plus1,
         range,
+        color,
     })
 }
 

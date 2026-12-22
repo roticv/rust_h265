@@ -32,7 +32,7 @@ use crate::pps::{Pps, parse_pps};
 use crate::sei::{HdrMetadata, SeiMessage, parse_sei};
 use crate::shared::SharedTable;
 use crate::slice::{SliceHeader, SliceType, parse_slice_segment_header};
-use crate::sps::{ShortTermRps, Sps, parse_sps};
+use crate::sps::{ColorInfo, ShortTermRps, Sps, parse_sps};
 
 /// Reference picture lists L0 and L1 of one slice.
 type RefPicLists = (Vec<Arc<DecodedPicture>>, Vec<Arc<DecodedPicture>>);
@@ -79,6 +79,9 @@ pub struct Frame {
     /// dimensions of the `u`/`v` planes relative to `width`/`height`
     /// (`SubWidthC`/`SubHeightC`, spec table 6-1).
     pub chroma_format_idc: u32,
+    /// Colour primaries, transfer function, matrix and range, from the
+    /// SPS's VUI.
+    pub color: ColorInfo,
     /// HDR metadata in effect: from this picture's SEI messages or an
     /// earlier picture's of the same coded video sequence.
     pub hdr: HdrMetadata,
@@ -218,6 +221,10 @@ impl PictureDecode {
                 last_sh.poc,
                 sps.bit_depth_luma,
             )
+        })
+        .map(|frame| Frame {
+            color: sps.color,
+            ..frame
         })
     }
 }
@@ -1178,6 +1185,7 @@ fn crop_frame<P: Pixel>(
             pic_order_cnt: poc,
             bit_depth,
             chroma_format_idc,
+            color: ColorInfo::default(),
             hdr: HdrMetadata::default(),
             sei: Vec::new(),
         });
@@ -1242,6 +1250,7 @@ fn crop_frame<P: Pixel>(
         pic_order_cnt: poc,
         bit_depth,
         chroma_format_idc,
+        color: ColorInfo::default(),
         hdr: HdrMetadata::default(),
         sei: Vec::new(),
     })
@@ -5520,7 +5529,8 @@ mod tests {
     /// Decode `nals` with `threads` threads; returns the errors (as text, so
     /// they compare; sorted, as frame threading reports slice-data errors
     /// on a later call than sequential decoding does) and every frame,
-    /// with its POC, all sample bytes and its SEI.
+    /// with its POC, all sample bytes and its SEI and
+    /// colour description.
     fn decode_with_threads(nals: &[NalUnit], threads: usize) -> (Vec<String>, Vec<(i32, Vec<u8>)>) {
         let mut dec = Decoder::new().with_threads(threads);
         let (mut results, mut frames) = (Vec::new(), Vec::new());
@@ -5532,7 +5542,7 @@ mod tests {
                     PixelData::U16(p) => bytes.extend(p.iter().flat_map(|s| s.to_le_bytes())),
                 }
             }
-            bytes.extend(format!("{:?} {:?}", f.hdr, f.sei).into_bytes());
+            bytes.extend(format!("{:?} {:?} {:?}", f.color, f.hdr, f.sei).into_bytes());
             frames.push((f.pic_order_cnt, bytes));
         };
         for nal in nals {
@@ -6567,6 +6577,41 @@ mod tests {
             // Decoding order, with a gap where the RASL pictures were.
             assert!(tags.is_sorted_by(|a, b| a < b));
             assert_eq!(tags[0], 1);
+        }
+    }
+
+    /// The VUI colour description, as set on the encoder and as FFmpeg
+    /// reads it, and its defaults; it changes with the active SPS.
+    ///
+    /// Fixture vui_color: x265, 64x64, 1 frame, `--sar 4:3 --overscan crop
+    /// --videoformat pal --range full --colorprim smpte432 --transfer
+    /// arib-std-b67 --colormatrix smpte170m --chromaloc 2`: three different
+    /// codes, and the optional fields around them.
+    #[test]
+    fn color_info() {
+        let color = |full_range, primaries, transfer, matrix| ColorInfo {
+            full_range,
+            primaries,
+            transfer,
+            matrix,
+        };
+        let all = [
+            ("vui_color_x265_64x64.h265", color(true, 12, 18, 6)),
+            ("inter420_100x68.h265", ColorInfo::default()),
+            ("sei_hdr10_x265_104x72.h265", color(false, 9, 16, 9)),
+        ];
+        let joined = all.map(|(name, _)| read_fixture(name)).concat();
+        let expected: Vec<ColorInfo> = all
+            .iter()
+            .flat_map(|(name, c)| {
+                let frames = decode_frames(&read_fixture(name), 1, true).len();
+                std::iter::repeat_n(*c, frames)
+            })
+            .collect();
+        for threads in [1, 4] {
+            let frames = decode_frames(&joined, threads, true);
+            let got: Vec<ColorInfo> = frames.iter().map(|f| f.color).collect();
+            assert_eq!(got, expected);
         }
     }
 

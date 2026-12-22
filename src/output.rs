@@ -213,6 +213,7 @@ mod tests {
             pic_order_cnt: poc,
             bit_depth: 8,
             chroma_format_idc: 1,
+            color: Default::default(),
             hdr: Default::default(),
             sei: Vec::new(),
         }

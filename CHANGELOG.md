@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 4:2:2 streams, 8 to 12 bits, instead of rejecting them. Their frames
   have `chroma_format_idc` 2 and chroma planes of half the luma width and
   the full height.
+- `Frame::color`: colour primaries, transfer characteristics, matrix
+  coefficients and full-range flag from the VUI.
 - SEI messages: `Frame::hdr` is the HDR metadata in effect (mastering
   display, content light level, ambient viewing environment, preferred
   transfer characteristics) and `Frame::sei` the messages sent with the

@@ -75,10 +75,12 @@
 //! 4:4:4, where they are full size, and 0 for monochrome (4:0:0), where they
 //! are empty.
 //!
-//! [`Frame::hdr`] is the HDR metadata in effect (mastering display, MaxCLL /
-//! MaxFALL, ambient viewing environment, preferred transfer function), and
-//! [`Frame::sei`] the SEI messages sent with the picture, such as time
-//! codes, closed captions and HDR10+ metadata (see [`SeiMessage`]).
+//! [`Frame::color`] says how to interpret the samples: colour primaries,
+//! transfer function, matrix and range, from the VUI. [`Frame::hdr`] is the
+//! HDR metadata in effect (mastering display, MaxCLL / MaxFALL, ambient
+//! viewing environment, preferred transfer function), and [`Frame::sei`] the
+//! SEI messages sent with the picture, such as time codes, closed captions
+//! and HDR10+ metadata (see [`SeiMessage`]).
 //!
 //! # Threads
 //!
@@ -159,6 +161,7 @@ pub use error::DecodeError;
 pub use nal::{NalUnit, NalUnitType, parse_annex_b, parse_hvcc, parse_nal};
 pub use pixel::{Pixel, PixelData};
 pub use sei::{HdrMetadata, SeiMessage, parse_sei};
+pub use sps::ColorInfo;
 
 #[cfg(test)]
 mod parameter_set_tests {
