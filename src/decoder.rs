@@ -5851,6 +5851,22 @@ mod tests {
         }
     }
 
+    /// Lossless CUs with implicit RDPCM keep the DC prediction's edge filter:
+    /// disableIntraBoundaryFilter covers only the angular modes. Against
+    /// HM's reconstruction (which is the source); FFmpeg differs on lossless
+    /// RDPCM. Fixture: HM `TAppEncoder`, 4:2:0 104x72,
+    /// `encoder_lowdelay_P_main.cfg`, 5 frames, `Profile main_RExt`,
+    /// `TransquantBypassEnable 1`, `CUTransquantBypassFlagForce 1`,
+    /// `ImplicitResidualDPCM 1`, `ExplicitResidualDPCM 1`,
+    /// `ResidualRotation 1`.
+    #[test]
+    fn test_lossless_implicit_rdpcm_keeps_dc_filter() {
+        assert_eq!(
+            decode_and_hash("rext_lossless_rdpcm_hm_420_104x72.h265", 5),
+            "e145b3f35ccb5cc0a9331ab117a856cfb63df2363f5879cd918491f7efcc8c65"
+        );
+    }
+
     /// Range-extension tools in inter streams, against the HM encoder's
     /// reconstruction (SHA-256 of its recon YUV). Each fixture is HM
     /// `TAppEncoder`, 96x64, I + 4 P (GOPSize 1), CTU 32, TransformSkip 1,

@@ -4666,9 +4666,10 @@ fn predict_intra_luma<P: Pixel>(
     let pic_w = state.width as usize;
     let pic_h = state.height as usize;
     let avail = compute_luma_avail_inner(state, x0, y0, size as u32, constrained_intra_pred_flag);
-    // disableIntraBoundaryFilter (spec 8.4.4.2.6): the DC and horizontal /
-    // vertical edge filters are off for lossless CUs using implicit RDPCM.
-    let edge_filters = !(sps.range.implicit_rdpcm_enabled_flag && cu_transquant_bypass);
+    // disableIntraBoundaryFilter (spec 8.4.4.2.6): the horizontal / vertical
+    // edge filters are off for lossless CUs using implicit RDPCM. It does not
+    // apply to the DC filter (8.4.4.2.5; HM does the same).
+    let angular_edge_filters = !(sps.range.implicit_rdpcm_enabled_flag && cu_transquant_bypass);
     let cip = constrained_intra_pred_flag
         .then(|| cip_masks(state, x0 as usize, y0 as usize, size, (0, 0)));
     let (mut top, mut left) = build_reference_samples(
@@ -4714,7 +4715,7 @@ fn predict_intra_luma<P: Pixel>(
         |dst, stride| {
             match mode {
                 0 => predict_planar(dst, stride, &top, &left, log2_size, bit_depth),
-                1 => predict_dc(dst, stride, &top, &left, log2_size, edge_filters, bit_depth),
+                1 => predict_dc(dst, stride, &top, &left, log2_size, true, bit_depth),
                 // The angular edge filters apply to component 0 only; passing a
                 // chroma index turns them off.
                 2..=34 => predict_angular(
@@ -4724,7 +4725,7 @@ fn predict_intra_luma<P: Pixel>(
                     &left,
                     log2_size,
                     mode,
-                    if edge_filters { 0 } else { 1 },
+                    if angular_edge_filters { 0 } else { 1 },
                     bit_depth,
                 ),
                 _ => {

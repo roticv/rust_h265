@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Lossless blocks with implicit RDPCM (a range-extensions tool) in DC
+  mode were predicted without the DC edge filter, giving wrong samples.
+
 ## [0.5.0] - 2026-12-21
 
 Monochrome streams decode, and damaged streams are handled more like
