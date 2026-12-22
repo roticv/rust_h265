@@ -14,8 +14,7 @@ use rust_h265::decoder::{Decoder, Frame};
 use rust_h265::nal::{NalUnit, parse_annex_b};
 use std::time::{Duration, Instant};
 
-/// Convert a YUV frame (monochrome, 4:2:0 or 4:4:4) to an ARGB pixel buffer
-/// for display.
+/// Convert a YUV frame (any chroma format) to an ARGB pixel buffer for display.
 fn yuv_to_argb(
     y: &[u8],
     u: &[u8],
@@ -27,15 +26,16 @@ fn yuv_to_argb(
     if chroma_format_idc == 0 {
         return y.iter().map(|&y| u32::from(y) * 0x01_01_01).collect();
     }
-    // Chroma subsampling shift: 1 for 4:2:0, 0 for 4:4:4.
-    let cs = if chroma_format_idc == 3 { 0 } else { 1 };
-    let cw = width >> cs;
+    // Chroma subsampling shifts: horizontal (4:2:0, 4:2:2), vertical (4:2:0).
+    let sw = u32::from(chroma_format_idc != 3);
+    let sh = u32::from(chroma_format_idc == 1);
+    let cw = width >> sw;
     let mut argb = vec![0u32; width * height];
     for row in 0..height {
         for col in 0..width {
             let y_val = y[row * width + col] as i32;
-            let u_val = u[(row >> cs) * cw + (col >> cs)] as i32 - 128;
-            let v_val = v[(row >> cs) * cw + (col >> cs)] as i32 - 128;
+            let u_val = u[(row >> sh) * cw + (col >> sw)] as i32 - 128;
+            let v_val = v[(row >> sh) * cw + (col >> sw)] as i32 - 128;
 
             let r = (y_val + ((v_val * 359 + 128) >> 8)).clamp(0, 255) as u32;
             let g = (y_val - ((u_val * 88 + v_val * 183 + 128) >> 8)).clamp(0, 255) as u32;

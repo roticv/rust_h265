@@ -1,21 +1,20 @@
 //! Pure Rust H.265 / HEVC video decoder.
 //!
-//! Decodes Main and Main 10 profile HEVC bitstreams, and monochrome, 4:2:0
-//! and 4:4:4 range-extensions streams up to 12 bits with every range-extension coding
-//! tool (cross-component prediction, RDPCM, transform-skip rotation and
+//! Decodes Main and Main 10 profile HEVC bitstreams, and range-extensions
+//! streams in every chroma format (4:0:0, 4:2:0, 4:2:2 and 4:4:4) up to 12
+//! bits with every range-extension coding tool (cross-component prediction, RDPCM, transform-skip rotation and
 //! context, extended precision, persistent Rice adaptation, CABAC bypass
 //! alignment, chroma QP offset lists, ...). 4:4:4 covers HEIF/HEIC images.
 //! Streams the decoder cannot decode correctly are rejected with
-//! [`DecodeError::Unsupported`] instead of being decoded wrongly: 4:2:2,
-//! bit depths above 12, and screen content coding. Input can be
-//! Annex B (start-code delimited,
-//! `.h265` files) via [`parse_annex_b`], length-prefixed NAL units from
+//! [`DecodeError::Unsupported`] instead of being decoded wrongly: bit
+//! depths above 12, 4:4:4 with separate colour planes, and screen content
+//! coding. Input can be Annex B (start-code delimited, `.h265` files) via [`parse_annex_b`], length-prefixed NAL units from
 //! MP4/MKV containers via [`parse_hvcc`], or single NAL units via
 //! [`parse_nal`].
 //!
 //! The decoder passes all 147 vectors of the JCT-VC HEVC_v1 conformance
-//! suite and the 36 JCT-VC-RExt vectors in its formats (monochrome, 4:2:0
-//! and 4:4:4, up to 12 bits), and is byte-exact against FFmpeg on its test fixtures,
+//! suite and the 43 JCT-VC-RExt vectors up to 12 bits, and is byte-exact against
+//! FFmpeg or the encoder's reconstruction on its test fixtures,
 //! including real 1080p Big Buck Bunny encodes in 8-bit and 10-bit.
 //!
 //! # Quick start
@@ -71,7 +70,8 @@
 //!
 //! A [`Frame`] holds cropped `y`, `u` and `v` planes as [`PixelData`]:
 //! `U8` for 8-bit streams, `U16` for deeper ones. `chroma_format_idc` is 1
-//! for 4:2:0, where `u` and `v` have half the width and height, 3 for
+//! for 4:2:0, where `u` and `v` have half the width and height, 2 for
+//! 4:2:2, where they have half the width and the full height, 3 for
 //! 4:4:4, where they are full size, and 0 for monochrome (4:0:0), where they
 //! are empty.
 //!

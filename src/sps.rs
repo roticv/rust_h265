@@ -331,7 +331,7 @@ pub struct Sps {
     pub pic_width_in_luma_samples: u32,
     pub pic_height_in_luma_samples: u32,
     /// Conformance window crop offsets, in units of `SubWidthC` /
-    /// `SubHeightC` luma samples (2 for 4:2:0, 1 for monochrome and 4:4:4).
+    /// `SubHeightC` luma samples (2 and 2 for 4:2:0, 2 and 1 for 4:2:2, else 1).
     pub conf_win_left_offset: u32,
     pub conf_win_right_offset: u32,
     pub conf_win_top_offset: u32,
@@ -456,11 +456,10 @@ impl Sps {
     }
 
     /// Cropped output width in luma samples (after conformance window).
-    /// For 4:2:0, `SubWidthC = 2`. Saturates to 0 on malformed input where
+    /// Saturates to 0 on malformed input where
     /// the conformance window exceeds the picture dimensions.
     pub fn cropped_width(&self) -> u32 {
-        let sub_width_c: u32 = if self.chroma_format_idc == 1 { 2 } else { 1 };
-        let crop = sub_width_c.saturating_mul(
+        let crop = self.sub_width_c().saturating_mul(
             self.conf_win_left_offset
                 .saturating_add(self.conf_win_right_offset),
         );
@@ -468,10 +467,9 @@ impl Sps {
     }
 
     /// Cropped output height in luma samples (after conformance window).
-    /// For 4:2:0, `SubHeightC = 2`. Saturates to 0 on malformed input.
+    /// Saturates to 0 on malformed input.
     pub fn cropped_height(&self) -> u32 {
-        let sub_height_c: u32 = if self.chroma_format_idc == 1 { 2 } else { 1 };
-        let crop = sub_height_c.saturating_mul(
+        let crop = self.sub_height_c().saturating_mul(
             self.conf_win_top_offset
                 .saturating_add(self.conf_win_bottom_offset),
         );
@@ -481,8 +479,7 @@ impl Sps {
 
 /// Reject a conformance window that does not fit inside the coded picture.
 /// Offsets are in chroma sample units, so they scale by `SubWidthC` /
-/// `SubHeightC` (2 for 4:2:0, 1 for monochrome and 4:4:4) to reach luma
-/// samples.
+/// `SubHeightC` to reach luma samples.
 #[allow(clippy::too_many_arguments)]
 fn validate_conformance_window(
     width: u32,
@@ -747,16 +744,11 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps, DecodeError> {
     if chroma_format_idc == 3 {
         separate_colour_plane_flag = r.read_bit()? == 1;
     }
-    // Supported formats: monochrome (0), 4:2:0 (1) and 4:4:4 (3). 4:2:2 (2)
-    // is not wired through the reconstruction pipeline, and 4:4:4 with
-    // separate colour planes would need three monochrome pictures decoded
-    // into one frame (`colour_plane_id`). See the chroma-geometry helpers on
-    // `Sps`.
+    // Every chroma format is supported except 4:4:4 with separate colour
+    // planes, which would need three monochrome pictures decoded into one
+    // frame (`colour_plane_id`). See the chroma-geometry helpers on `Sps`.
     if separate_colour_plane_flag {
         return Err(DecodeError::Unsupported("separate colour planes"));
-    }
-    if chroma_format_idc == 2 {
-        return Err(DecodeError::Unsupported("4:2:2 chroma format"));
     }
 
     let pic_width_in_luma_samples = r.read_ue()?;
@@ -785,11 +777,11 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps, DecodeError> {
         conf_win_right_offset = r.read_ue()?;
         conf_win_top_offset = r.read_ue()?;
         conf_win_bottom_offset = r.read_ue()?;
-        // SubWidthC = SubHeightC = 2 for 4:2:0, 1 for monochrome and 4:4:4.
-        let (sub_w, sub_h) = if chroma_format_idc == 1 {
-            (2, 2)
-        } else {
-            (1, 1)
+        // (SubWidthC, SubHeightC), spec table 6-1.
+        let (sub_w, sub_h) = match chroma_format_idc {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
         };
         validate_conformance_window(
             pic_width_in_luma_samples,

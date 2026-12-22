@@ -40,7 +40,8 @@ use crate::vps::{Vps, parse_vps};
 /// A reconstructed video frame in planar layout.
 ///
 /// The luma plane holds `width * height` samples; the size of the chroma
-/// planes depends on `chroma_format_idc` (empty for monochrome). `pic_order_cnt` is the full (signed) POC
+/// planes depends on `chroma_format_idc` (empty for monochrome).
+/// `pic_order_cnt` is the full (signed) POC
 /// computed per spec 8.3.1 — 0 for IDR pictures, and the MSB-extended LSB
 /// for non-IDR pictures.
 ///
@@ -55,7 +56,8 @@ use crate::vps::{Vps, parse_vps};
 pub struct Frame {
     /// Luma plane, `width * height` samples in raster order.
     pub y: PixelData,
-    /// Cb plane. Half the luma width and height for 4:2:0, full size for
+    /// Cb plane. Half the luma width and height for 4:2:0, half the width and
+    /// the full height for 4:2:2, full size for
     /// 4:4:4, empty for monochrome (see `chroma_format_idc`).
     pub u: PixelData,
     /// Cr plane, the same size as `u`.
@@ -5517,6 +5519,7 @@ mod tests {
             "ctu64_wpp.h265",
             "rext_rice_wpp_hm_444_96x64.h265",
             "mono_wpp_slices_hm_104x72.h265",
+            "cip422_wpp_slices_hm_104x72.h265",
         ] {
             let data = read_fixture(name);
             let clean = parse_annex_b(&data);
@@ -5928,7 +5931,7 @@ mod tests {
 
     /// A rejected SPS replaces an earlier SPS with the same ID: the slices
     /// that follow it fail instead of decoding with the stale SPS. The
-    /// rejected stream is 4:2:2 (x265 `--input-csp i422`, 64x64, 1 frame),
+    /// rejected stream is the same one with separate_colour_plane_flag set,
     /// which the decoder does not support; it is reported at the SPS and at
     /// its slice, and no frame comes out of it.
     #[test]
@@ -5936,8 +5939,30 @@ mod tests {
         let good = read_fixture("intra444_96x96.h265");
         let (good_frames, good_errors) = decode_collect_errors(&good);
         assert!(good_errors.is_empty());
-        let mut data = good.clone();
-        data.extend_from_slice(&read_fixture("unsupported_422_x265_64x64.h265"));
+        let mut bad = good.clone();
+        let sps = bad
+            .windows(5)
+            .position(|w| w == [0, 0, 1, 0x42, 0x01])
+            .unwrap()
+            + 5;
+        // The flag is bit 110 of the SPS payload: 8 bits, 96 of
+        // profile_tier_level, sps_id ue(0) and chroma_format_idc ue(3). The
+        // payload up to it has emulation prevention bytes, if any, as
+        // 00 00 03 in the profile's reserved bits.
+        let mut rbsp_byte = 0;
+        let mut at = sps;
+        while rbsp_byte < 110 / 8 {
+            at += 1;
+            if bad[at - 2..=at] != [0, 0, 3] {
+                rbsp_byte += 1;
+            }
+        }
+        if bad[at - 2..=at] == [0, 0, 3] {
+            at += 1;
+        }
+        assert_eq!(bad[at] & 0x02, 0);
+        bad[at] |= 0x02;
+        let data = [&good[..], &bad].concat();
         let (frames, errors) = decode_collect_errors(&data);
         assert_eq!(frames, good_frames);
         assert!(errors.len() >= 2, "errors {errors:?}");
@@ -6133,6 +6158,104 @@ mod tests {
             hash, expected,
             "444 inter 10-bit hash mismatch:\n  got: {hash}\n  exp: {expected}"
         );
+    }
+
+    /// 4:2:2 streams, byte-exact against the encoder's reconstruction (HM's
+    /// or x265's) or FFmpeg. In 4:2:2 a transform unit has two square chroma
+    /// blocks per component, one above the other, the lower one predicted
+    /// from the reconstructed upper one.
+    ///
+    /// Fixtures, from FFmpeg's `testsrc2` with `noise=alls=12:allf=t` and a
+    /// fade-in, converted to `yuv422p*`:
+    ///
+    /// - intra422: x265 `--input-csp i422`, 64x64, 1 frame.
+    /// - inter422*_100x68: libx265 `keyint=8:bframes=2:b-adapt=0:weightp=1:
+    ///   weightb=1:scenecut=0:min-cu-size=8:ctu=32`; 8, 10 and 12 bits.
+    /// - inter422_ctu16_slices: the same with `ctu=16:slices=3:wpp=1`.
+    ///   FFmpeg differs from x265's reconstruction in a few Cr samples next
+    ///   to block edges; the hash is x265's.
+    /// - HM ones: `TAppEncoder`, 104x72, `encoder_lowdelay_P_main.cfg`, 5
+    ///   frames, QP 27, plus: 2x2 tiles with 16x16 CTUs / PCM from 8x8 at
+    ///   QP 1 / constrained intra prediction, WPP, a slice every 14 16x16
+    ///   CTUs and transform skip / lossless with implicit and explicit RDPCM
+    ///   and rotation (FFmpeg differs, as in 4:4:4) / chroma QP offset
+    ///   lists, persistent Rice adaptation, RDPCM and transform skip up to
+    ///   16x16.
+    #[test]
+    fn test_decode_422_byte_exact() {
+        for (name, frames, expected) in [
+            (
+                "intra422_x265_64x64.h265",
+                1,
+                "68ab4056a9d068a27a2d6abd61cde1067d17f74b80612856de6b0332992fb9b5",
+            ),
+            (
+                "inter422_100x68.h265",
+                8,
+                "ba0bf09dc2e7def8bb17ddb2e3a6660b48ff6c2f9e18d056e0aa34c9ca087333",
+            ),
+            (
+                "inter422_10bit_100x68.h265",
+                8,
+                "fc2019251f90791376131457c54ffeb25947a8b32fc5f2eb7921489eda377777",
+            ),
+            (
+                "inter422_12bit_100x68.h265",
+                8,
+                "cd9a1cd5ff78cfb812655f273647a4cceefeec60a0631516041f604e927d8df2",
+            ),
+            (
+                "inter422_ctu16_slices_200x136.h265",
+                8,
+                "364e684406de9ffb02fc57f3899e11fa99bbaf1833b6c120924cb0642acae7c8",
+            ),
+            (
+                "tiles422_hm_104x72.h265",
+                5,
+                "4007a2c34680b0612fadadc2a7827f7b4918ca686f7468831673f5b24fb852a6",
+            ),
+            (
+                "pcm422_hm_104x72.h265",
+                5,
+                "643db5c9cafeb1f7977868bf67b237831468dfdfde31d65d287ed5f11058e9c2",
+            ),
+            (
+                "cip422_wpp_slices_hm_104x72.h265",
+                5,
+                "dc136ef85049422e35eea12effb824c3aff402c79126b0af191e622646ade4eb",
+            ),
+            (
+                "rext422_lossless_rdpcm_hm_104x72.h265",
+                5,
+                "ab7247c8300f2d3f83a7f2598282609a5fe446afee79c4a91f93fba724ee3ddf",
+            ),
+            (
+                "rext422_qpadj_hm_104x72.h265",
+                5,
+                "f212d662499534161a634e37949bc7f9db355a57e70911af45fc88e061e47d40",
+            ),
+        ] {
+            assert_eq!(
+                decode_and_hash(name, frames),
+                expected,
+                "{name} hash mismatch"
+            );
+        }
+    }
+
+    /// 4:2:2 chroma planes have half the luma width and its full height, also
+    /// after the conformance window (coded size 104x72).
+    #[test]
+    fn test_422_frame_dimensions() {
+        let mut dec = Decoder::new();
+        for nal in parse_annex_b(&read_fixture("inter422_100x68.h265")) {
+            dec.decode_nal(&nal).unwrap();
+        }
+        let frame = dec.flush().unwrap();
+        assert_eq!(frame.chroma_format_idc, 2);
+        assert_eq!((frame.width, frame.height), (100, 68));
+        assert_eq!(frame.u.len(), 50 * 68);
+        assert_eq!(frame.v.len(), 50 * 68);
     }
 
     /// Monochrome (4:0:0) streams, byte-exact against FFmpeg (`gray`,

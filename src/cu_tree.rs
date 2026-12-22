@@ -3644,8 +3644,16 @@ impl<'a> PcmBitReader<'a> {
 /// 7.3.8.10 / FFmpeg `cbf_cb[]` propagation).
 #[derive(Debug, Clone, Copy, Default)]
 struct TransformTreeCbf {
-    cbf_cb: bool,
-    cbf_cr: bool,
+    /// Per chroma block of the transform unit: 4:2:2 has two, one above the
+    /// other; the other formats use the first only.
+    cbf_cb: [bool; 2],
+    cbf_cr: [bool; 2],
+}
+
+impl TransformTreeCbf {
+    fn any(&self) -> bool {
+        self.cbf_cb[0] || self.cbf_cb[1] || self.cbf_cr[0] || self.cbf_cr[1]
+    }
 }
 
 /// Recursive transform tree decode (HEVC spec 7.3.8.10).
@@ -3699,15 +3707,23 @@ fn decode_transform_tree<P: Pixel>(
     let mut cbf_cr = parent_cbf.cbf_cr;
     let cat = sps.chroma_array_type();
     if cat != 0 && (log2_trafo_size > 2 || cat == 3) {
-        if trafo_depth == 0 || parent_cbf.cbf_cb {
-            cbf_cb = decode_cbf_cb_cr(cabac, contexts, trafo_depth) != 0;
-        }
-        if trafo_depth == 0 || parent_cbf.cbf_cr {
-            cbf_cr = decode_cbf_cb_cr(cabac, contexts, trafo_depth) != 0;
+        // 4:2:2 codes a second flag, for the lower chroma block, where the
+        // chroma blocks are (a split 8×8 keeps its chroma at the 8×8 level).
+        let two = cat == 2 && (!split_transform_flag || log2_trafo_size == 3);
+        for (cbf, parent) in [
+            (&mut cbf_cb, parent_cbf.cbf_cb),
+            (&mut cbf_cr, parent_cbf.cbf_cr),
+        ] {
+            if trafo_depth == 0 || parent[0] {
+                cbf[0] = decode_cbf_cb_cr(cabac, contexts, trafo_depth) != 0;
+                if two {
+                    cbf[1] = decode_cbf_cb_cr(cabac, contexts, trafo_depth) != 0;
+                }
+            }
         }
     }
-    state.last_cbf_cb = cbf_cb;
-    state.last_cbf_cr = cbf_cr;
+    state.last_cbf_cb = cbf_cb[0] || cbf_cb[1];
+    state.last_cbf_cr = cbf_cr[0] || cbf_cr[1];
 
     let inherited = TransformTreeCbf { cbf_cb, cbf_cr };
 
@@ -3944,7 +3960,7 @@ fn decode_transform_unit<P: Pixel>(
     // ---- Step 2: cbf_luma decode.
     // FFmpeg gates cbf_luma decoding behind:
     //   pred_mode == INTRA || trafo_depth != 0 || any chroma cbf set
-    let cbf_luma = if is_intra || trafo_depth != 0 || inherited.cbf_cb || inherited.cbf_cr {
+    let cbf_luma = if is_intra || trafo_depth != 0 || inherited.any() {
         decode_cbf_luma(cabac, contexts, trafo_depth) != 0
     } else {
         true
@@ -3969,14 +3985,17 @@ fn decode_transform_unit<P: Pixel>(
     }
 
     let new_cbf = inherited;
-    let do_chroma_inline = sps.chroma_format_idc == 1 && log2_trafo_size > 2;
-    let do_chroma_deferred = sps.chroma_format_idc == 1 && log2_trafo_size == 2 && blk_idx == 3;
+    // 4:2:0 and 4:2:2: the chroma TB is half as wide as the luma TB (4:2:2 has
+    // two of them, one above the other), and four 4×4 luma TBs share theirs.
+    let half_width_chroma = matches!(sps.chroma_array_type(), 1 | 2);
+    let do_chroma_inline = half_width_chroma && log2_trafo_size > 2;
+    let do_chroma_deferred = half_width_chroma && log2_trafo_size == 2 && blk_idx == 3;
     // 4:4:4: the chroma TB matches the luma TB one-for-one — processed at every
     // leaf, at the luma position and size, with no half-size scaling and no
     // 4×4 deferral.
     let do_chroma_444 = sps.chroma_array_type() == 3;
 
-    if cbf_luma || inherited.cbf_cb || inherited.cbf_cr {
+    if cbf_luma || inherited.any() {
         if pps.cu_qp_delta_enabled_flag && !state.is_cu_qp_delta_coded {
             let abs = decode_cu_qp_delta_abs(cabac, contexts) as i32;
             let signed = if abs != 0 {
@@ -4004,7 +4023,7 @@ fn decode_transform_unit<P: Pixel>(
 
         // cu_chroma_qp_offset (spec 7.3.8.11 / FFmpeg hevcdec.c:1349-1366).
         // Decoded once per CU on the first TU with non-zero chroma cbf.
-        let cbf_chroma = inherited.cbf_cb || inherited.cbf_cr;
+        let cbf_chroma = inherited.any();
         if slice_params.cu_chroma_qp_offset_enabled_flag
             && cbf_chroma
             && !cu_transquant_bypass
@@ -4086,8 +4105,8 @@ fn decode_transform_unit<P: Pixel>(
         }
 
         // ---- Step 4: chroma prediction + (optional) residual.
-        // For 4:2:0, chroma TU is at log2_trafo_size - 1 (half the luma TU).
-        // The chroma QP is derived from the luma QP via spec table 8-9.
+        // For 4:2:0 and 4:2:2, chroma TBs are at log2_trafo_size - 1 (half the
+        // luma TB's width).
         let log2_trafo_size_c = if do_chroma_444 {
             log2_trafo_size
         } else if do_chroma_inline {
@@ -4119,6 +4138,7 @@ fn decode_transform_unit<P: Pixel>(
                     log2_trafo_size,
                     chroma_mode,
                     pps.constrained_intra_pred_flag,
+                    1..=2,
                 )?;
                 decode_chroma_residuals(
                     cabac,
@@ -4131,8 +4151,7 @@ fn decode_transform_unit<P: Pixel>(
                     log2_trafo_size_c,
                     log2_trafo_size,
                     qp_y,
-                    inherited.cbf_cb,
-                    inherited.cbf_cr,
+                    inherited,
                     true,
                     cu_transquant_bypass,
                     slice_params.slice_cb_qp_offset,
@@ -4149,6 +4168,7 @@ fn decode_transform_unit<P: Pixel>(
                     log2_trafo_size - 1,
                     chroma_mode,
                     pps.constrained_intra_pred_flag,
+                    1..=2,
                 )?;
                 decode_chroma_residuals(
                     cabac,
@@ -4161,8 +4181,7 @@ fn decode_transform_unit<P: Pixel>(
                     log2_trafo_size_c,
                     log2_trafo_size,
                     qp_y,
-                    inherited.cbf_cb,
-                    inherited.cbf_cr,
+                    inherited,
                     true,
                     cu_transquant_bypass,
                     slice_params.slice_cb_qp_offset,
@@ -4179,6 +4198,7 @@ fn decode_transform_unit<P: Pixel>(
                     log2_trafo_size,
                     chroma_mode,
                     pps.constrained_intra_pred_flag,
+                    1..=2,
                 )?;
                 decode_chroma_residuals(
                     cabac,
@@ -4191,8 +4211,7 @@ fn decode_transform_unit<P: Pixel>(
                     log2_trafo_size_c,
                     log2_trafo_size + 1,
                     qp_y,
-                    inherited.cbf_cb,
-                    inherited.cbf_cr,
+                    inherited,
                     true,
                     cu_transquant_bypass,
                     slice_params.slice_cb_qp_offset,
@@ -4202,7 +4221,7 @@ fn decode_transform_unit<P: Pixel>(
             }
         } else {
             // Inter chroma residual. Paths per spec 7.3.8.11:
-            //  * `do_chroma_inline` (4:2:0) / `do_chroma_444` — chroma TU at
+            //  * `do_chroma_inline` (4:2:0, 4:2:2) / `do_chroma_444` — chroma TU at
             //    the luma position; the size difference (half for 4:2:0, equal
             //    for 4:4:4) is already carried by `log2_trafo_size_c`, so the
             //    residual_coding() call is identical.
@@ -4215,9 +4234,7 @@ fn decode_transform_unit<P: Pixel>(
             // With cross-component prediction a chroma residual exists
             // even without a chroma cbf.
             let ccp_inter = ccp_possible;
-            if (do_chroma_inline || do_chroma_444)
-                && (inherited.cbf_cb || inherited.cbf_cr || ccp_inter)
-            {
+            if (do_chroma_inline || do_chroma_444) && (inherited.any() || ccp_inter) {
                 decode_chroma_residuals(
                     cabac,
                     contexts,
@@ -4229,15 +4246,14 @@ fn decode_transform_unit<P: Pixel>(
                     log2_trafo_size_c,
                     log2_trafo_size,
                     qp_y,
-                    inherited.cbf_cb,
-                    inherited.cbf_cr,
+                    inherited,
                     false,
                     cu_transquant_bypass,
                     slice_params.slice_cb_qp_offset,
                     slice_params.slice_cr_qp_offset,
                     ccp_inter,
                 )?;
-            } else if do_chroma_deferred && (inherited.cbf_cb || inherited.cbf_cr) {
+            } else if do_chroma_deferred && inherited.any() {
                 decode_chroma_residuals(
                     cabac,
                     contexts,
@@ -4249,8 +4265,7 @@ fn decode_transform_unit<P: Pixel>(
                     log2_trafo_size_c,
                     log2_trafo_size + 1,
                     qp_y,
-                    inherited.cbf_cb,
-                    inherited.cbf_cr,
+                    inherited,
                     false,
                     cu_transquant_bypass,
                     slice_params.slice_cb_qp_offset,
@@ -4260,6 +4275,12 @@ fn decode_transform_unit<P: Pixel>(
             }
         }
     } else if is_intra {
+        // 4:2:2 has two chroma blocks, one above the other.
+        let chroma_blocks = if state.chroma_array_type == 2 {
+            2u32
+        } else {
+            1
+        };
         if do_chroma_444 {
             let x_pu = (x0 >> state.log2_min_pu_size) as usize;
             let y_pu = (y0 >> state.log2_min_pu_size) as usize;
@@ -4272,29 +4293,36 @@ fn decode_transform_unit<P: Pixel>(
                 log2_trafo_size,
                 chroma_mode,
                 pps.constrained_intra_pred_flag,
+                1..=2,
             )?;
         } else if do_chroma_inline {
             let chroma_mode = state.last_chroma_pred_mode;
-            predict_intra_chroma(
-                state,
-                sps,
-                x0,
-                y0,
-                log2_trafo_size - 1,
-                chroma_mode,
-                pps.constrained_intra_pred_flag,
-            )?;
+            for blk in 0..chroma_blocks {
+                predict_intra_chroma(
+                    state,
+                    sps,
+                    x0,
+                    y0 + (blk << (log2_trafo_size - 1)),
+                    log2_trafo_size - 1,
+                    chroma_mode,
+                    pps.constrained_intra_pred_flag,
+                    1..=2,
+                )?;
+            }
         } else if do_chroma_deferred {
             let chroma_mode = state.last_chroma_pred_mode;
-            predict_intra_chroma(
-                state,
-                sps,
-                x_base,
-                y_base,
-                log2_trafo_size,
-                chroma_mode,
-                pps.constrained_intra_pred_flag,
-            )?;
+            for blk in 0..chroma_blocks {
+                predict_intra_chroma(
+                    state,
+                    sps,
+                    x_base,
+                    y_base + (blk << log2_trafo_size),
+                    log2_trafo_size,
+                    chroma_mode,
+                    pps.constrained_intra_pred_flag,
+                    1..=2,
+                )?;
+            }
         }
     }
 
@@ -4466,6 +4494,9 @@ fn decode_cross_comp_pred(cabac: &mut CabacReader, contexts: &mut CabacContexts,
     (1 << (abs_plus1 - 1)) * (1 - 2 * sign)
 }
 
+/// Decode and add the chroma residuals of a transform unit whose chroma
+/// starts at luma position `(x0, y0)`. An intra unit's (upper) chroma blocks
+/// are already predicted; the lower ones of 4:2:2 are predicted here.
 #[allow(clippy::too_many_arguments)]
 fn decode_chroma_residuals<P: Pixel>(
     cabac: &mut CabacReader,
@@ -4478,8 +4509,7 @@ fn decode_chroma_residuals<P: Pixel>(
     log2_trafo_size_c: u8,
     log2_trafo_size_luma: u8,
     qp_y: i32,
-    cbf_cb: bool,
-    cbf_cr: bool,
+    cbf: TransformTreeCbf,
     is_intra: bool,
     cu_transquant_bypass: bool,
     slice_cb_qp_offset: i32,
@@ -4487,10 +4517,32 @@ fn decode_chroma_residuals<P: Pixel>(
     ccp: bool,
 ) -> Result<(), DecodeError> {
     let x_c = (x0 >> state.chroma_shift_w) as usize;
-    let y_c = (y0 >> state.chroma_shift_h) as usize;
-
-    for c_idx in 1..=2u8 {
-        let cbf = if c_idx == 1 { cbf_cb } else { cbf_cr };
+    let size_c = 1usize << log2_trafo_size_c;
+    // Order (spec 7.3.8.12): the Cb blocks, then the Cr blocks, each from
+    // top to bottom (4:2:2 has two per component).
+    let blocks = if state.chroma_array_type == 2 { 2 } else { 1 };
+    for (c_idx, blk) in (1..=2u8).flat_map(|c| (0..blocks).map(move |b| (c, b))) {
+        let cbf = if c_idx == 1 {
+            cbf.cbf_cb[blk]
+        } else {
+            cbf.cbf_cr[blk]
+        };
+        let y0 = y0 + ((blk * size_c) as u32);
+        let y_c = (y0 >> state.chroma_shift_h) as usize;
+        if is_intra && blk == 1 {
+            // The lower block of 4:2:2 is predicted from the reconstructed
+            // upper one.
+            predict_intra_chroma(
+                state,
+                sps,
+                x0,
+                y0,
+                log2_trafo_size_c,
+                state.last_chroma_pred_mode,
+                pps.constrained_intra_pred_flag,
+                c_idx..=c_idx,
+            )?;
+        }
         // cross_comp_pred(x0, y0, c) precedes the component's residual
         // (spec 7.3.8.12): ResScaleVal for this chroma component.
         let res_scale_val = if ccp {
@@ -4539,7 +4591,6 @@ fn decode_chroma_residuals<P: Pixel>(
         } else {
             ScanOrder::Diag
         };
-        let size_c = 1usize << log2_trafo_size_c;
         let mut residual = if cbf {
             let block = decode_residual_coding(
                 cabac,
@@ -4665,7 +4716,7 @@ fn predict_intra_luma<P: Pixel>(
     let size = 1usize << log2_size;
     let pic_w = state.width as usize;
     let pic_h = state.height as usize;
-    let avail = compute_luma_avail_inner(state, x0, y0, size as u32, constrained_intra_pred_flag);
+    let avail = compute_luma_avail(state, x0, y0, size as u32);
     // disableIntraBoundaryFilter (spec 8.4.4.2.6): the horizontal / vertical
     // edge filters are off for lossless CUs using implicit RDPCM. It does not
     // apply to the DC filter (8.4.4.2.5; HM does the same).
@@ -4751,18 +4802,19 @@ fn compute_luma_avail<P: Pixel>(
     y0: u32,
     size: u32,
 ) -> ReferenceAvailability {
-    compute_luma_avail_inner(state, x0, y0, size, false)
+    compute_avail(state, x0, y0, size, size)
 }
 
-/// Core availability computation. When `constrained_intra_pred` is true,
-/// additionally requires that all neighbor min-PUs in each direction were
-/// intra-coded (pred_flag == 0 in tab_mvf).
-fn compute_luma_avail_inner<P: Pixel>(
+/// Core availability computation for a block of `width` × `height` luma
+/// samples (not square for 4:2:2 chroma). constrained_intra_pred is applied
+/// per sample by the caller through `cip_masks` (spec 8.4.4.2.2 marks
+/// individual samples of non-intra blocks unavailable), not here.
+fn compute_avail<P: Pixel>(
     state: &PictureState<P>,
     x0: u32,
     y0: u32,
-    size: u32,
-    constrained_intra_pred: bool,
+    width: u32,
+    height: u32,
 ) -> ReferenceAvailability {
     let pic_w = state.width;
     let pic_h = state.height;
@@ -4818,20 +4870,20 @@ fn compute_luma_avail_inner<P: Pixel>(
 
     // cand_up_right: if the TU's right edge reaches exactly the CTB
     // boundary, the up-right samples are in the CTB above-right.
-    let cand_up_right = if x0b + size == ctb_size {
+    let cand_up_right = if x0b + width == ctb_size {
         // Cross-CTB: need above-right CTB + must be at CTB top edge.
         ctb_up_right_flag && y0b == 0
     } else {
         cand_up
     };
     // Additional clamp: up-right must be within picture width.
-    let cand_up_right = cand_up_right && (x0 + size) < pic_w;
+    let cand_up_right = cand_up_right && (x0 + width) < pic_w;
 
     // cand_bottom_left: if the TU's bottom edge reaches the bottom of the
     // current CTB (or tile/picture bottom), bottom-left is unavailable.
     // FFmpeg uses `end_of_tiles_y = min(y_ctb + ctb_size, height)`.
     let end_of_tiles_y = ((ctb_y + 1) * ctb_size).min(pic_h);
-    let cand_bottom_left = if (y0 + size) >= end_of_tiles_y {
+    let cand_bottom_left = if (y0 + height) >= end_of_tiles_y {
         false
     } else {
         cand_left
@@ -4848,7 +4900,8 @@ fn compute_luma_avail_inner<P: Pixel>(
 
     let x_tb = (x0 >> min_tb_log2) as i32 & tb_mask;
     let y_tb = (y0 >> min_tb_log2) as i32 & tb_mask;
-    let size_in_tbs = (size >> min_tb_log2) as i32;
+    let width_in_tbs = (width >> min_tb_log2) as i32;
+    let height_in_tbs = (height >> min_tb_log2) as i32;
 
     let zscan = |x: i32, y: i32| -> i32 {
         if x < 0 || y < 0 {
@@ -4869,28 +4922,22 @@ fn compute_luma_avail_inner<P: Pixel>(
 
     let cur_z = zscan(x_tb, y_tb);
 
-    let up_right = cand_up_right && cur_z > zscan((x_tb + size_in_tbs) & tb_mask, y_tb - 1);
+    let up_right = cand_up_right && cur_z > zscan((x_tb + width_in_tbs) & tb_mask, y_tb - 1);
 
-    let bottom_left = cand_bottom_left && cur_z > zscan(x_tb - 1, (y_tb + size_in_tbs) & tb_mask);
+    let bottom_left = cand_bottom_left && cur_z > zscan(x_tb - 1, (y_tb + height_in_tbs) & tb_mask);
 
     // --- up, left, up_left use simple raster-scan checks ---
     let up = cand_up && y0 > 0;
     let left = cand_left && x0 > 0;
     let up_left = cand_up_left && x0 > 0 && y0 > 0;
 
-    let avail = ReferenceAvailability {
+    ReferenceAvailability {
         up_left,
         up,
         up_right,
         left,
         bottom_left,
-    };
-
-    // constrained_intra_pred is applied per sample by the caller through
-    // `cip_masks` (spec 8.4.4.2.2 marks individual samples of non-intra
-    // blocks unavailable), not per direction here.
-    let _ = constrained_intra_pred;
-    avail
+    }
 }
 
 /// Per-sample "from an intra block" flags for constrained intra prediction
@@ -4928,8 +4975,9 @@ fn cip_masks<P: Pixel>(
 
 /// Same as `predict_intra_luma` but for one chroma plane (Cb and Cr both
 /// use the same logic — different planes, same prediction). The chroma
-/// position `(x0, y0)` here is in **luma sample coordinates**; we right-shift
-/// by `hshift = vshift = 1` for 4:2:0.
+/// position `(x0, y0)` here is in **luma sample coordinates**, scaled down by
+/// the chroma shifts. `components`: 1 = Cb, 2 = Cr.
+#[allow(clippy::too_many_arguments)]
 fn predict_intra_chroma<P: Pixel>(
     state: &mut PictureState<P>,
     sps: &Sps,
@@ -4938,21 +4986,21 @@ fn predict_intra_chroma<P: Pixel>(
     log2_size: u8,
     mode: u8,
     constrained_intra_pred_flag: bool,
+    components: std::ops::RangeInclusive<u8>,
 ) -> Result<(), DecodeError> {
     let size = 1usize << log2_size;
     let pic_w_c = (state.width >> state.chroma_shift_w) as usize;
     let pic_h_c = (state.height >> state.chroma_shift_h) as usize;
     let x_c = (x0_luma >> state.chroma_shift_w) as usize;
     let y_c = (y0_luma >> state.chroma_shift_h) as usize;
-    let avail = compute_chroma_avail(
+    // Chroma neighbours are available iff the co-located luma ones are. In
+    // luma samples the block is twice as wide as high for 4:2:2.
+    let avail = compute_avail(
         state,
         x0_luma,
         y0_luma,
-        // Availability is computed in luma coordinates; a `size`-wide chroma
-        // block spans `size << SubWidthC-shift` luma samples (equal in both
-        // dimensions for 4:2:0 and 4:4:4).
         (size as u32) << state.chroma_shift_w,
-        constrained_intra_pred_flag,
+        (size as u32) << state.chroma_shift_h,
     );
     let dst_stride = state.uv_stride;
     let cip = constrained_intra_pred_flag.then(|| {
@@ -4965,10 +5013,9 @@ fn predict_intra_chroma<P: Pixel>(
         )
     });
 
-    for plane_idx in 0..2 {
-        let c_idx = (plane_idx + 1) as u8; // 1 = Cb, 2 = Cr
+    for c_idx in components {
         let (mut top, mut left) = {
-            let src_plane = if plane_idx == 0 {
+            let src_plane = if c_idx == 1 {
                 &state.u_plane
             } else {
                 &state.v_plane
@@ -5006,7 +5053,7 @@ fn predict_intra_chroma<P: Pixel>(
         }
 
         let (bit_depth_c, row_exact) = (state.bit_depth_c, state.row_exact);
-        let plane = if plane_idx == 0 {
+        let plane = if c_idx == 1 {
             &mut state.u_plane
         } else {
             &mut state.v_plane
@@ -5042,19 +5089,6 @@ fn predict_intra_chroma<P: Pixel>(
         )?;
     }
     Ok(())
-}
-
-/// Chroma availability mirrors luma availability — derived from the
-/// luma-coordinate position. For 4:2:0 the chroma TU's neighbors are
-/// available iff the corresponding luma neighbors were decoded.
-fn compute_chroma_avail<P: Pixel>(
-    state: &PictureState<P>,
-    x0_luma: u32,
-    y0_luma: u32,
-    luma_size: u32,
-    constrained_intra_pred: bool,
-) -> ReferenceAvailability {
-    compute_luma_avail_inner(state, x0_luma, y0_luma, luma_size, constrained_intra_pred)
 }
 
 /// Apply the inverse transform to a luma residual block and add it to the
@@ -5234,6 +5268,17 @@ fn decode_intra_mode_signaling<P: Pixel>(
                 mapped
             }
         };
+    }
+
+    if state.chroma_array_type == 2 {
+        // 4:2:2 chroma samples are twice as far apart horizontally as
+        // vertically: map the mode to the angle it has on that grid (spec
+        // table 8-3, process422).
+        const MODE_422: [u8; 35] = [
+            0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20, 21, 22, 23, 23, 24, 24,
+            25, 25, 26, 27, 27, 28, 28, 29, 29, 30, 31,
+        ];
+        chroma_modes[0] = MODE_422[chroma_modes[0] as usize];
     }
 
     // Publish the chroma mode(s) per position so the transform unit can look
