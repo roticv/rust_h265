@@ -19,5 +19,11 @@ exclude = ["testdata/", "tools/", ".github/", "CLAUDE.md"]
 sha2 = "0.10"
 minifb = "0.28"
 
+# `test`: run the unit tests of its colour conversion.
+[[example]]
+name = "play"
+path = "examples/play/main.rs"
+test = true
+
 [[example]]
 name = "bench_decode"

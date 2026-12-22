@@ -5,47 +5,19 @@
 //! Streams decode: feeds NALs incrementally, lets the decoder's
 //! display-order mode release frames in display order, then displays each
 //! frame at the specified rate.
+//! Colours follow the stream's description (matrix, range); HDR video (PQ,
+//! HLG) is tone-mapped to SDR.
 //! Press Escape to quit. With --loop, playback repeats from the beginning.
 //! Decodes on all cores by default (`Decoder::with_threads`); `--threads 1`
 //! decodes on the calling thread.
 
+mod color;
+
+use color::{Converter, Params};
 use minifb::{Key, Window, WindowOptions};
 use rust_h265::decoder::{Decoder, Frame};
 use rust_h265::nal::{NalUnit, parse_annex_b};
 use std::time::{Duration, Instant};
-
-/// Convert a YUV frame (any chroma format) to an ARGB pixel buffer for display.
-fn yuv_to_argb(
-    y: &[u8],
-    u: &[u8],
-    v: &[u8],
-    width: usize,
-    height: usize,
-    chroma_format_idc: u32,
-) -> Vec<u32> {
-    if chroma_format_idc == 0 {
-        return y.iter().map(|&y| u32::from(y) * 0x01_01_01).collect();
-    }
-    // Chroma subsampling shifts: horizontal (4:2:0, 4:2:2), vertical (4:2:0).
-    let sw = u32::from(chroma_format_idc != 3);
-    let sh = u32::from(chroma_format_idc == 1);
-    let cw = width >> sw;
-    let mut argb = vec![0u32; width * height];
-    for row in 0..height {
-        for col in 0..width {
-            let y_val = y[row * width + col] as i32;
-            let u_val = u[(row >> sh) * cw + (col >> sw)] as i32 - 128;
-            let v_val = v[(row >> sh) * cw + (col >> sw)] as i32 - 128;
-
-            let r = (y_val + ((v_val * 359 + 128) >> 8)).clamp(0, 255) as u32;
-            let g = (y_val - ((u_val * 88 + v_val * 183 + 128) >> 8)).clamp(0, 255) as u32;
-            let b = (y_val + ((u_val * 454 + 128) >> 8)).clamp(0, 255) as u32;
-
-            argb[row * width + col] = (r << 16) | (g << 8) | b;
-        }
-    }
-    argb
-}
 
 /// Frames in display order, decoded on demand: the decoder's display-order
 /// mode releases each frame once the stream's reorder limit allows it.
@@ -80,15 +52,40 @@ impl<'a> FrameSource<'a> {
     }
 }
 
-fn to_argb(f: &Frame) -> Vec<u32> {
-    yuv_to_argb(
-        f.y.as_u8().expect("8-bit"),
-        f.u.as_u8().expect("8-bit"),
-        f.v.as_u8().expect("8-bit"),
-        f.width as usize,
-        f.height as usize,
-        f.chroma_format_idc,
-    )
+/// A frame ready for display.
+struct Picture {
+    pixels: Vec<u32>,
+    width: usize,
+    height: usize,
+}
+
+/// Converts frames for display, setting up again when the colour
+/// description, HDR metadata or format changes.
+struct Renderer {
+    converter: Option<Converter>,
+    threads: usize,
+}
+
+impl Renderer {
+    fn render(&mut self, f: &Frame) -> Picture {
+        let params = Params::of(f);
+        if self.converter.as_ref().is_none_or(|c| c.params != params) {
+            eprintln!("Colour: {}", params.describe());
+            self.converter = None;
+        }
+        let converter = self.converter.get_or_insert_with(|| Converter::new(params));
+        Picture {
+            pixels: converter.convert(f, self.threads),
+            width: f.width as usize,
+            height: f.height as usize,
+        }
+    }
+}
+
+fn show(window: &mut Window, picture: &Picture) {
+    window
+        .update_with_buffer(&picture.pixels, picture.width, picture.height)
+        .expect("failed to update window");
 }
 
 fn main() {
@@ -136,7 +133,11 @@ fn main() {
         std::process::exit(1);
     };
     let (width, height) = (first.width as usize, first.height as usize);
-    let first_frame_argb = to_argb(&first);
+    let mut renderer = Renderer {
+        converter: None,
+        threads,
+    };
+    let mut picture = renderer.render(&first);
 
     let fps = fps_override.unwrap_or(30.0);
     let fps_source = if fps_override.is_some() {
@@ -176,11 +177,8 @@ fn main() {
     let mut frame_count = 0u64;
 
     // Display first frame.
-    window
-        .update_with_buffer(&first_frame_argb, width, height)
-        .expect("failed to update window");
+    show(&mut window, &picture);
     frame_count += 1;
-    let mut last_argb = first_frame_argb;
 
     'outer: loop {
         let Some(f) = source.next_frame() else {
@@ -192,14 +190,12 @@ fn main() {
             }
             eprintln!("Finished ({} frames). Press Escape to quit.", frame_count);
             while window.is_open() && !window.is_key_down(Key::Escape) {
-                window
-                    .update_with_buffer(&last_argb, width, height)
-                    .expect("failed to update window");
+                show(&mut window, &picture);
                 std::thread::sleep(Duration::from_millis(10));
             }
             break;
         };
-        last_argb = to_argb(&f);
+        picture = renderer.render(&f);
         frame_count += 1;
 
         // Wait for frame timing.
@@ -216,9 +212,7 @@ fn main() {
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        window
-            .update_with_buffer(&last_argb, width, height)
-            .expect("failed to update window");
+        show(&mut window, &picture);
     }
 
     eprintln!("Played {} frames", frame_count);

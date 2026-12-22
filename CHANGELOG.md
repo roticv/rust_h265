@@ -20,8 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   picture. `parse_sei` parses an SEI NAL unit on its own. Malformed
   messages are not an error: they are kept raw or, if truncated, dropped.
 
+### Changed
+
+- The `play` example uses the stream's matrix and range instead of always
+  full-range BT.601, and tone-maps HDR (PQ, HLG) to SDR.
+
 ### Fixed
 
+- The `play` example panicked on streams deeper than 8 bits.
 - Lossless blocks with implicit RDPCM (a range-extensions tool) in DC
   mode were predicted without the DC edge filter, giving wrong samples.
 
