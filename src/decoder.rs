@@ -29,6 +29,7 @@ use crate::error::DecodeError;
 use crate::nal::{NalUnit, NalUnitType};
 use crate::pixel::{Pixel, PixelData};
 use crate::pps::{Pps, parse_pps};
+use crate::sei::{HdrMetadata, SeiMessage, parse_sei};
 use crate::shared::SharedTable;
 use crate::slice::{SliceHeader, SliceType, parse_slice_segment_header};
 use crate::sps::{ShortTermRps, Sps, parse_sps};
@@ -78,6 +79,22 @@ pub struct Frame {
     /// dimensions of the `u`/`v` planes relative to `width`/`height`
     /// (`SubWidthC`/`SubHeightC`, spec table 6-1).
     pub chroma_format_idc: u32,
+    /// HDR metadata in effect: from this picture's SEI messages or an
+    /// earlier picture's of the same coded video sequence.
+    pub hdr: HdrMetadata,
+    /// The SEI messages sent with this picture, prefix and suffix, in
+    /// bitstream order (at most 256).
+    pub sei: Vec<SeiMessage>,
+}
+
+/// SEI messages kept per picture. Real streams have a handful; the limit
+/// bounds the memory a stream of tiny messages can take.
+const MAX_SEI_MESSAGES: usize = 256;
+
+/// Append `messages` to `list`, up to `MAX_SEI_MESSAGES` in all.
+fn push_sei(list: &mut Vec<SeiMessage>, messages: Vec<SeiMessage>) {
+    let room = MAX_SEI_MESSAGES.saturating_sub(list.len());
+    list.extend(messages.into_iter().take(room));
 }
 
 /// Runtime-dispatched picture state that can hold either 8-bit or 16-bit pixels.
@@ -137,6 +154,10 @@ struct PictureInProgress {
     /// NAL unit type of the picture's first slice; every slice of a picture
     /// has the same one (spec 7.4.2.4.4).
     nal_unit_type: NalUnitType,
+    /// HDR metadata in effect at the picture, and its SEI messages so far
+    /// (suffix SEI follows the slices), for its `Frame`.
+    hdr: HdrMetadata,
+    sei: Vec<SeiMessage>,
 }
 
 /// Tile scan derivation tables for a given (SPS, PPS) pair (spec 6.5.1).
@@ -245,6 +266,9 @@ struct InFlight {
     handle: crate::parallel::TaskHandle<PictureResult>,
     /// PicOutputFlag: whether its frame is output.
     output: bool,
+    /// For its frame, which its thread returns without them.
+    hdr: HdrMetadata,
+    sei: Vec<SeiMessage>,
 }
 
 /// The body of a picture thread: decode the slices it receives (the loop
@@ -880,6 +904,12 @@ pub struct Decoder {
     active_pps_id: Option<u32>,
     parameter_sets_changed: bool,
 
+    /// Prefix SEI messages received since the last slice: they belong to
+    /// the picture whose first slice follows.
+    pending_sei: Vec<SeiMessage>,
+    /// HDR metadata of the current coded video sequence.
+    hdr: HdrMetadata,
+
     /// Min-TB Z-scan table shared by every picture with the same geometry,
     /// keyed by (width, height, log2 CTB size, log2 min TB size). Building
     /// it per picture was a measurable share of decode time.
@@ -1148,6 +1178,8 @@ fn crop_frame<P: Pixel>(
             pic_order_cnt: poc,
             bit_depth,
             chroma_format_idc,
+            hdr: HdrMetadata::default(),
+            sei: Vec::new(),
         });
     }
 
@@ -1210,6 +1242,8 @@ fn crop_frame<P: Pixel>(
         pic_order_cnt: poc,
         bit_depth,
         chroma_format_idc,
+        hdr: HdrMetadata::default(),
+        sei: Vec::new(),
     })
 }
 
@@ -1484,6 +1518,18 @@ impl Decoder {
             // picture.
             NalUnitType::Aud | NalUnitType::Eob => self.end_picture(),
             t if t.is_vcl() => self.decode_slice(nal, t),
+            NalUnitType::PrefixSei => {
+                push_sei(&mut self.pending_sei, parse_sei(&nal.rbsp));
+                Ok(None)
+            }
+            NalUnitType::SuffixSei => {
+                // For the picture before it. There is none if that picture
+                // was skipped (RASL) or its first slice failed.
+                if let Some(pic) = self.current_picture.as_mut() {
+                    push_sei(&mut pic.sei, parse_sei(&nal.rbsp));
+                }
+                Ok(None)
+            }
             _ => Ok(None),
         }
     }
@@ -1503,6 +1549,7 @@ impl Decoder {
     /// waiting is released, and each call returns the next one in display
     /// order until `None`.
     pub fn flush(&mut self) -> Option<Frame> {
+        self.pending_sei.clear();
         // A picture still in progress at the end of the stream (its last
         // slices lost or failed) is finished with its missing CTBs filled.
         if let Some(pic) = self.current_picture.take()
@@ -1536,6 +1583,8 @@ impl Decoder {
         // Cleared until this segment's reference lists are built, whatever
         // happens to it before then (as FFmpeg does).
         let previous_slice_initialized = std::mem::replace(&mut self.slice_initialized, false);
+        // The SEI messages before this slice, for the picture it starts.
+        let mut sei = std::mem::take(&mut self.pending_sei);
         // first_slice_segment_in_pic_flag is the slice header's first bit.
         if nal.rbsp.first().is_some_and(|b| b & 0x80 != 0) {
             // The previous picture never completed: slices were lost or
@@ -1547,7 +1596,20 @@ impl Decoder {
             {
                 self.pending_frames.push_back(frame);
             }
+            if self.has_no_rasl_output(nut) {
+                // HDR metadata lasts until the coded video sequence ends.
+                self.hdr = HdrMetadata::default();
+            }
+            sei.iter().for_each(|m| self.hdr.apply(m));
             self.activate_parameter_sets(nal, nut)?;
+        } else if !sei.is_empty() {
+            // Between a picture's slices (such as decoding unit
+            // information). Or the picture's first slice was lost: then its
+            // HDR metadata still applies to the pictures after it.
+            sei.iter().for_each(|m| self.hdr.apply(m));
+            if let Some(pic) = self.current_picture.as_mut() {
+                push_sei(&mut pic.sei, std::mem::take(&mut sei));
+            }
         }
 
         // Phase 3c-2: resolve PPS tile geometry and cache the tile-scan
@@ -1657,8 +1719,7 @@ impl Decoder {
             // picture after an EOS NAL. Such a picture starts a new coded
             // video sequence: its POC MSB is 0 (8.3.1) and, for a CRA, the
             // associated RASL pictures are not decoded (8.1.3).
-            let no_rasl_output_flag =
-                nut.is_irap() && (!nut.is_cra() || !self.seen_picture || self.after_eos);
+            let no_rasl_output_flag = self.has_no_rasl_output(nut);
             // C.5.2.2: an IRAP with NoRaslOutputFlag = 1 other than the
             // first picture ends output of the previous sequence.
             starts_new_sequence = no_rasl_output_flag && self.seen_picture;
@@ -1921,6 +1982,8 @@ impl Decoder {
                 total_ctbs,
                 slice_ref_pocs: Vec::new(),
                 nal_unit_type: nut,
+                hdr: self.hdr,
+                sei,
             });
         } else {
             let pic = self
@@ -2109,6 +2172,12 @@ impl Decoder {
         Ok(None)
     }
 
+    /// NoRaslOutputFlag (spec 8.1.3) of a picture starting now with NAL unit
+    /// type `nut`: such an IRAP picture starts a coded video sequence.
+    fn has_no_rasl_output(&self, nut: NalUnitType) -> bool {
+        nut.is_irap() && (!nut.is_cra() || !self.seen_picture || self.after_eos)
+    }
+
     /// Spec 8.3.1: prevTid0Pic is simply the previous TemporalId-0 picture
     /// that is not RASL/RADL/sub-layer non-reference. IRAP pictures qualify
     /// like any other, so store their actual POC (a mid-stream CRA keeps a
@@ -2139,6 +2208,7 @@ impl Decoder {
         &mut self,
         last_sh: SliceHeader,
         slice_ref_pocs: Vec<(i32, crate::dpb::SliceRefLists)>,
+        (hdr, sei): (HdrMetadata, Vec<SeiMessage>),
         thread: PictureThread,
     ) -> Result<Option<Frame>, DecodeError> {
         let sps = self
@@ -2170,6 +2240,8 @@ impl Decoder {
             id: thread.id,
             handle: thread.handle,
             output,
+            hdr,
+            sei,
         });
         // At most `threads` pictures in flight: wait for the oldest.
         while self.in_flight.len() > self.threads {
@@ -2191,7 +2263,11 @@ impl Decoder {
         self.pool.recycle_state(result.state);
         self.deferred_errors.extend(result.errors);
         let frame = match result.frame {
-            Ok(frame) => Some(frame),
+            Ok(mut frame) => {
+                frame.hdr = f.hdr;
+                frame.sei = f.sei;
+                Some(frame)
+            }
             Err(e) => {
                 self.deferred_errors.push_back(e);
                 None
@@ -2230,6 +2306,7 @@ impl Decoder {
                 return self.finish_threaded_picture(
                     pic.last_slice_header,
                     pic.slice_ref_pocs,
+                    (pic.hdr, pic.sei),
                     *thread,
                 );
             }
@@ -2244,7 +2321,9 @@ impl Decoder {
             .as_ref()
             .ok_or(DecodeError::InvalidSyntax("picture without active PPS"))?;
         let last_sh = &pic.last_slice_header;
-        let emitted_frame = decode.finish(sps, pps, last_sh, threads)?;
+        let mut emitted_frame = decode.finish(sps, pps, last_sh, threads)?;
+        emitted_frame.hdr = pic.hdr;
+        emitted_frame.sei = std::mem::take(&mut pic.sei);
         let last_sh_cloned = last_sh.clone();
         let picture_poc = last_sh_cloned.poc;
         let pic_width = sps.pic_width_in_luma_samples;
@@ -5441,7 +5520,7 @@ mod tests {
     /// Decode `nals` with `threads` threads; returns the errors (as text, so
     /// they compare; sorted, as frame threading reports slice-data errors
     /// on a later call than sequential decoding does) and every frame,
-    /// with its POC and all sample bytes.
+    /// with its POC, all sample bytes and its SEI.
     fn decode_with_threads(nals: &[NalUnit], threads: usize) -> (Vec<String>, Vec<(i32, Vec<u8>)>) {
         let mut dec = Decoder::new().with_threads(threads);
         let (mut results, mut frames) = (Vec::new(), Vec::new());
@@ -5453,6 +5532,7 @@ mod tests {
                     PixelData::U16(p) => bytes.extend(p.iter().flat_map(|s| s.to_le_bytes())),
                 }
             }
+            bytes.extend(format!("{:?} {:?}", f.hdr, f.sei).into_bytes());
             frames.push((f.pic_order_cnt, bytes));
         };
         for nal in nals {
@@ -6256,6 +6336,253 @@ mod tests {
         assert_eq!((frame.width, frame.height), (100, 68));
         assert_eq!(frame.u.len(), 50 * 68);
         assert_eq!(frame.v.len(), 50 * 68);
+    }
+
+    /// Decode with `threads` threads, in display order or decoding order.
+    fn decode_frames(data: &[u8], threads: usize, display: bool) -> Vec<Frame> {
+        let mut dec = Decoder::new().with_threads(threads);
+        if display {
+            dec = dec.with_display_order();
+        }
+        let mut frames = Vec::new();
+        for nal in parse_annex_b(data) {
+            frames.extend(dec.decode_nal(&nal).unwrap());
+            frames.extend(std::iter::from_fn(|| dec.next_output()));
+        }
+        frames.extend(std::iter::from_fn(|| dec.flush()));
+        frames
+    }
+
+    /// picture_checksum (spec D.3.19) of one plane.
+    fn plane_checksum(plane: &PixelData, width: usize) -> u32 {
+        let samples: Vec<u32> = match plane {
+            PixelData::U8(p) => p.iter().map(|&s| s as u32).collect(),
+            PixelData::U16(p) => p.iter().map(|&s| s as u32).collect(),
+        };
+        let mut sum = 0u32;
+        for (i, s) in samples.into_iter().enumerate() {
+            let (x, y) = ((i % width) as u32, (i / width) as u32);
+            let mask = (x & 0xFF) ^ (y & 0xFF) ^ (x >> 8) ^ (y >> 8);
+            sum = sum.wrapping_add((s & 0xFF) ^ mask);
+            if plane.as_u16().is_some() {
+                sum = sum.wrapping_add((s >> 8) ^ mask);
+            }
+        }
+        sum
+    }
+
+    /// Each frame carries its own picture's SEI messages: the checksum
+    /// in its picture hash SEI (a suffix SEI, after the slices) is that of
+    /// its samples, with frame reordering and with threads.
+    ///
+    /// Fixtures, 104x72 from FFmpeg's `testsrc2` with
+    /// `noise=alls=12:allf=t`:
+    ///
+    /// - sei_hdr10: x265, 8 frames, 10-bit, `--keyint 5 --min-keyint 5
+    ///   --no-open-gop --bframes 2 --b-adapt 0 --crf 32 --master-display
+    ///   "G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)
+    ///   L(10000000,50)" --max-cll "1000,400" --atc-sei 18 --hash 3` (its
+    ///   CRC, `--hash 2`, is wrong).
+    /// - sei_hm: HM `TAppEncoder`, `encoder_lowdelay_P_main.cfg`, 5 frames,
+    ///   QP 32, checksum picture hash, recovery point, one full time code
+    ///   (12:34:56:07, offset 5), display orientation 90, ambient viewing
+    ///   environment and preferred transfer characteristics 18.
+    #[test]
+    fn sei_messages_reach_their_frames() {
+        for (name, count) in [("sei_hdr10_x265_104x72.h265", 8), ("sei_hm_104x72.h265", 5)] {
+            let data = read_fixture(name);
+            for (threads, display) in [(1, false), (1, true), (4, false), (4, true)] {
+                let frames = decode_frames(&data, threads, display);
+                assert_eq!(frames.len(), count);
+                for f in &frames {
+                    let w = f.width as usize;
+                    let expected = [(&f.y, w), (&f.u, w / 2), (&f.v, w / 2)]
+                        .map(|(p, w)| plane_checksum(p, w))
+                        .to_vec();
+                    let hash = SeiMessage::PictureHash(crate::sei::PictureHash::Checksum(expected));
+                    assert!(
+                        f.sei.contains(&hash),
+                        "{name} POC {} threads {threads}: {:?}",
+                        f.pic_order_cnt,
+                        f.sei
+                    );
+                }
+            }
+        }
+    }
+
+    /// SEI contents as set on the encoders' command lines (see
+    /// `sei_messages_reach_their_frames`; FFmpeg reads the same values).
+    #[test]
+    fn sei_contents() {
+        use crate::sei::*;
+        let frames = decode_frames(&read_fixture("sei_hm_104x72.h265"), 1, true);
+        let ambient = AmbientViewing {
+            illuminance: 3_140_000,
+            light: (15635, 16450),
+        };
+        let expected = [
+            SeiMessage::DisplayOrientation(Some(DisplayOrientation {
+                hor_flip: false,
+                ver_flip: false,
+                anticlockwise_rotation: 90,
+                persistence: false,
+            })),
+            SeiMessage::TimeCode(vec![Some(ClockTimestamp {
+                units_field_based: false,
+                counting_type: 4,
+                discontinuity: false,
+                cnt_dropped: false,
+                n_frames: 7,
+                seconds: Some(56),
+                minutes: Some(34),
+                hours: Some(12),
+                time_offset: 5,
+            })]),
+            SeiMessage::AmbientViewing(ambient),
+            SeiMessage::AlternativeTransfer(18),
+            SeiMessage::RecoveryPoint(RecoveryPoint {
+                recovery_poc_cnt: 0,
+                exact_match: true,
+                broken_link: false,
+            }),
+        ];
+        // The sixth is the picture hash, the only one on the other frames.
+        assert_eq!(frames[0].sei[..5], expected);
+        assert_eq!(frames[0].sei.len(), 6);
+        assert!(frames[1..].iter().all(|f| f.sei.len() == 1));
+        for f in &frames {
+            let hdr = HdrMetadata {
+                ambient_viewing: Some(ambient),
+                preferred_transfer: Some(18),
+                ..Default::default()
+            };
+            assert_eq!(f.hdr, hdr);
+        }
+    }
+
+    /// HDR metadata applies to the rest of its coded video sequence, and
+    /// not to the next one.
+    #[test]
+    fn hdr_metadata_lasts_for_its_sequence() {
+        use crate::sei::*;
+        let hdr = HdrMetadata {
+            mastering_display: Some(MasteringDisplay {
+                primaries: [(13250, 34500), (7500, 3000), (34000, 16000)],
+                white_point: (15635, 16450),
+                max_luminance: 10_000_000,
+                min_luminance: 50,
+            }),
+            content_light_level: Some(ContentLightLevel {
+                max_content_light_level: 1000,
+                max_pic_average_light_level: 400,
+            }),
+            ambient_viewing: None,
+            preferred_transfer: Some(18),
+        };
+        let data = read_fixture("sei_hdr10_x265_104x72.h265");
+        // Every IDR picture has the messages: 5 + 3 frames.
+        let frames = decode_frames(&data, 1, true);
+        assert!(frames.iter().all(|f| f.hdr == hdr));
+
+        // Without those of the second IDR picture.
+        let mut nals = parse_annex_b(&data);
+        let second_idr = nals
+            .iter()
+            .rposition(|n| n.nal_unit_type.is_irap())
+            .unwrap();
+        let mut i = 0;
+        nals.retain(|n| {
+            i += 1;
+            i < second_idr - 3 || n.nal_unit_type != NalUnitType::PrefixSei
+        });
+        for threads in [1, 4] {
+            let mut dec = Decoder::new().with_display_order().with_threads(threads);
+            let mut has_hdr = Vec::new();
+            for nal in &nals {
+                dec.decode_nal(nal).unwrap();
+                has_hdr.extend(std::iter::from_fn(|| dec.next_output()).map(|f| f.hdr == hdr));
+            }
+            has_hdr.extend(std::iter::from_fn(|| dec.flush()).map(|f| f.hdr == hdr));
+            assert_eq!(has_hdr, [[true; 5].as_slice(), &[false; 3]].concat());
+        }
+
+        // A CRA picture in the middle of a sequence does not end it.
+        let mut data: Vec<u8> = vec![0, 0, 1, 0x4E, 1, 144, 4, 3, 0xE8, 1, 0x90, 0x80];
+        data.extend(read_fixture("open_gop_cra.h265"));
+        let frames = decode_frames(&data, 1, true);
+        assert!(frames.len() > 150);
+        assert!(frames.iter().all(|f| f.hdr.content_light_level.is_some()));
+    }
+
+    /// The SEI messages of a skipped picture go with it instead of leaking
+    /// to its neighbours: every frame gets the two tagged messages put
+    /// before and after its own slice, in a stream starting with a CRA
+    /// picture whose RASL pictures are skipped.
+    #[test]
+    fn sei_of_skipped_pictures_is_dropped() {
+        let sei_nal = |nal_header: u8, tag: u8| {
+            let mut nal = vec![0, 0, 1, nal_header, 1, 5, 17];
+            nal.extend([1; 16]); // UUID
+            nal.extend([tag, 0x80]);
+            nal
+        };
+        let data = read_fixture("seek_to_cra.h265");
+        let starts: Vec<usize> = (0..data.len() - 3)
+            .filter(|&i| data[i..i + 3] == [0, 0, 1])
+            .collect();
+        let (mut out, mut pictures) = (Vec::new(), 0);
+        for (k, &start) in starts.iter().enumerate() {
+            let nal = &data[start..starts.get(k + 1).copied().unwrap_or(data.len())];
+            let is_slice = nal[3] >> 1 < 32;
+            if is_slice {
+                assert_ne!(nal[5] & 0x80, 0, "one slice per picture");
+                pictures += 1;
+                out.extend(sei_nal(39 << 1, pictures));
+            }
+            out.extend_from_slice(nal);
+            if is_slice {
+                out.extend(sei_nal(40 << 1, pictures));
+            }
+        }
+        for threads in [1, 4] {
+            let frames = decode_frames(&out, threads, false);
+            assert!(!frames.is_empty() && frames.len() < pictures as usize);
+            let mut tags = Vec::new();
+            for f in &frames {
+                let own: Vec<u8> = f
+                    .sei
+                    .iter()
+                    .filter_map(|m| match m {
+                        SeiMessage::UserDataUnregistered { uuid, payload } if *uuid == [1; 16] => {
+                            Some(payload[0])
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(own.len(), 2, "POC {}", f.pic_order_cnt);
+                assert_eq!(own[0], own[1], "POC {}", f.pic_order_cnt);
+                tags.push(own[0]);
+            }
+            // Decoding order, with a gap where the RASL pictures were.
+            assert!(tags.is_sorted_by(|a, b| a < b));
+            assert_eq!(tags[0], 1);
+        }
+    }
+
+    /// The number of messages kept per picture is bounded.
+    #[test]
+    fn sei_message_count_is_limited() {
+        let mut data = Vec::new();
+        for _ in 0..3 {
+            data.extend([0, 0, 1, 0x4E, 1]);
+            data.extend([147, 1, 18].repeat(200));
+            data.push(0x80);
+        }
+        data.extend(read_fixture("inter420_100x68.h265"));
+        let frames = decode_frames(&data, 1, false);
+        assert_eq!(frames[0].sei.len(), MAX_SEI_MESSAGES);
+        assert!(frames[1].sei.is_empty());
     }
 
     /// Monochrome (4:0:0) streams, byte-exact against FFmpeg (`gray`,
