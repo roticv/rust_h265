@@ -7,11 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-21
+
+Monochrome streams decode, and damaged streams are handled more like
+FFmpeg. Callers that index `Frame::u` / `Frame::v` must check
+`chroma_format_idc` first: frames can now have empty chroma planes.
+
 ### Added
 
 - Monochrome (4:0:0) streams, 8 to 12 bits, instead of rejecting them.
   Their frames have `chroma_format_idc` 0 and empty `u` and `v` planes:
   code that indexes the chroma planes must check for it.
+
+### Changed
+
+- Slice segments of damaged streams that do not follow on from the
+  previous one are rejected, as in FFmpeg, instead of decoding with the
+  wrong header or CABAC state: a dependent segment whose previous segment
+  is missing or failed, or that starts a picture, and a slice whose NAL
+  unit type differs from its picture's first slice.
+- A picture repeating the POC of a reference picture in its coded video
+  sequence is rejected (8.3.1), as in FFmpeg.
+
+### Fixed
+
+- PPS range extensions apply only with a range-extensions profile, as in
+  FFmpeg. A Main or Main 10 stream setting them could switch on
+  range-extension tools or fail to decode.
+- Scaling list deltas outside -128..=127 wrap modulo 256, as in FFmpeg,
+  instead of being clamped.
+- Deblocking compared motion vectors near opposite ends of their range
+  with an overflowing subtraction: a panic with overflow checks, a wrong
+  boundary strength without.
+- `delta_chroma_log2_weight_denom` near `i32::MAX` no longer overflows.
+- Motion vector prediction in damaged streams follows FFmpeg: below-left
+  and above-right candidates must precede the block in decoding order,
+  spatial scaling handles a neighbour referencing the current POC, and
+  temporal prediction falls back to the centre position when the
+  bottom-right CTB has no reference lists.
 
 ## [0.4.1] - 2026-11-02
 
