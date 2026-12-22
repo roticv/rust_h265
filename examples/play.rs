@@ -14,7 +14,8 @@ use rust_h265::decoder::{Decoder, Frame};
 use rust_h265::nal::{NalUnit, parse_annex_b};
 use std::time::{Duration, Instant};
 
-/// Convert a YUV frame (4:2:0 or 4:4:4) to an ARGB pixel buffer for display.
+/// Convert a YUV frame (monochrome, 4:2:0 or 4:4:4) to an ARGB pixel buffer
+/// for display.
 fn yuv_to_argb(
     y: &[u8],
     u: &[u8],
@@ -23,6 +24,9 @@ fn yuv_to_argb(
     height: usize,
     chroma_format_idc: u32,
 ) -> Vec<u32> {
+    if chroma_format_idc == 0 {
+        return y.iter().map(|&y| u32::from(y) * 0x01_01_01).collect();
+    }
     // Chroma subsampling shift: 1 for 4:2:0, 0 for 4:4:4.
     let cs = if chroma_format_idc == 3 { 0 } else { 1 };
     let cw = width >> cs;

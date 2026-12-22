@@ -4,15 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Status
 
-**Complete for Main and Main 10, and for the 4:2:0 / 4:4:4 range-extension
-profiles up to 12 bits with every RExt coding tool.** Conformance
-(`tools/conformance/`): JCT-VC HEVC_v1 147 / 147, JCT-VC-RExt 34 / 34 of
+**Complete for Main and Main 10, and for the 4:0:0 / 4:2:0 / 4:4:4
+range-extension profiles up to 12 bits with every RExt coding tool.** Conformance
+(`tools/conformance/`): JCT-VC HEVC_v1 147 / 147, JCT-VC-RExt 36 / 36 of
 the vectors in supported formats. Byte-exact against FFmpeg on the in-tree
 fixtures and the 6 Big Buck Bunny benchmark transcodes (720p / 1080p,
 8-bit and 10-bit); the RExt HM fixtures are checked against HM's
 reconstruction instead, since FFmpeg lacks bypass alignment and differs
 on lossless rotation / RDPCM. Rejected with `DecodeError::Unsupported`
-rather than decoded wrongly: 4:2:2, monochrome, bit depth > 12, SCC.
+rather than decoded wrongly: 4:2:2, separate colour planes, bit depth > 12, SCC.
 Display-order output (`with_display_order`) and recovery from damaged
 slices are in place. `with_threads(n)` runs frame threading with row-level reference progress (2.5-3.8x with 4 threads), plus wavefront rows for a picture with nothing to overlap with; no hand-written SIMD (MC, SAO and
 the inverse transform are compiler-vectorised): about 1.5-1.6x slower
@@ -96,6 +96,7 @@ use rust_h265::{Decoder, Frame, DecodeError, parse_annex_b, parse_hvcc, parse_na
 - kvazaar used for `pps_loop_filter_across_slices_enabled_flag = 0` fixture
 - `DecodeLimits` (`Decoder::with_limits`) caps per-picture pixels (Level 6.2 MaxLumaPs) and estimated memory; SPS exceeding it returns `DecodeError::ResourceLimit`
 - 4:4:4 fixtures (x265 `--input-csp i444`): `intra444_96x96`, `intra444_10bit_96x96`, `intra444_100x68` (conformance window in luma units), `inter444_96x96` (P), `inter444_b_96x96` (B + weighted pred), `inter444_10bit_96x96`, `inter444_100x68`
+- 4:0:0 fixtures: `mono_x265_100x68`, `mono_10bit_x265_100x68`, `mono_12bit_x265_100x68` (B + weighted pred), `mono_pcm_hm_104x72`, `mono_lossless_hm_104x72`, `mono_wpp_slices_hm_104x72`, `mono_tiles_kvazaar_384x256`
 - Tiles with real content: `tiles_inter_kvazaar_384x256.h265` (kvazaar 3x2, IPPP, no filtering across tiles), `tiles_hm_no_lf_across_832x256.h265` / `tiles_hm_lf_across_832x256.h265` (HM, non-uniform 3x2, both loop-filter-across-tiles settings), `tiles_resize.h265` (resolution change keeping the PPS)
 - `inter420_100x68.h265`: non-CTB-aligned width with inter prediction (reference plane stride != width)
 - `pcm444_hm_64x64.h265` / `pcm444_10bit_hm_64x64.h265`: HM-encoded 4:4:4 PCM (full-size chroma payload), 8-bit and 10-bit
@@ -111,6 +112,7 @@ use rust_h265::{Decoder, Frame, DecodeError, parse_annex_b, parse_hvcc, parse_na
 - **Inter 4×4 luma TU:** The 4×4 DST is only for intra; inter 4×4 uses regular DCT. Also, `do_chroma_deferred` (blk_idx == 3) must be handled for both intra AND inter paths.
 - **prevTid0Pic and CRA:** Per spec 8.3.1 an IRAP is an ordinary prevTid0Pic candidate: store its real POC, never reset to 0 (only an IDR has POC 0). A CRA that starts decoding (first picture or after EOS) has NoRaslOutputFlag = 1: force POC MSB = 0 and skip its RASL pictures, as FFmpeg does.
 - **Chroma geometry is not hard-coded 4:2:0:** `PictureState::chroma_shift_w/h` (log2 SubWidthC/SubHeightC) and `Sps::chroma_array_type()` drive every luma-to-chroma mapping. Conformance-window offsets are in chroma units, so they scale by SubWidthC (2 for 4:2:0, 1 for 4:4:4). 4:4:4 chroma: TBs match luma size (no 4×4 deferral), cbf signalled at every size, per-PU chroma modes for NxN, luma-style reference smoothing, chroma QP = Min(qPi, 51), deblock on the 8-sample grid. Inter chroma MC uses `chroma_mv()` = `mv * 2 >> log2(SubWidthC)` in eighth-chroma-sample units, chroma block = PU size >> shift, and the chroma MC scratch buffers are sized 64×64.
+- **Monochrome has empty chroma planes:** with `chroma_array_type == 0`, `u_plane` / `v_plane` have length 0 and `uv_stride` is 0 (shifts are 0), so code cutting all three planes into rows works unchanged, but anything addressing a chroma block must check `chroma_array_type` first. Not coded: `slice_sao_chroma_flag`, the chroma weights, `intra_chroma_pred_mode`, chroma cbf, PCM chroma. The SPS parser sets the unused chroma bit depths to luma's.
 - **Reference planes keep the CTU-aligned stride:** `DecodedPicture::y_stride` / `uv_stride` come from `PictureState`, not from `width`. Motion compensation must read references through those fields; using `width` as the stride silently corrupts every inter picture when the width is not a multiple of the CTB size (e.g. 100×68 with CTU 32).
 - **Neighbour availability (spec 6.4.1) means same slice AND same tile:** use `cu_tree::neighbour_available` for CABAC context neighbours (split_cu_flag, cu_skip_flag), MPM candidates and similar; SAO merge and merge/AMVP candidates do their own slice+tile checks. Loop filters must honour `loop_filter_across_tiles_enabled_flag` (`PictureState::filter_across_tiles`). Flat-content fixtures hide these bugs; test tiles with real content (`tiles_inter_kvazaar_384x256.h265`, `tiles_hm_*_832x256.h265`).
 - **QP prediction uses the CU origin:** `cu_qp_delta` coded in a TU derives qPY_PRED from the CU origin (`PictureState::cu_origin`), not the TU or transform-tree base. In a CU larger than the quantization group the two differ and the TU version reads stale QPs from inside the CU. Only 64×64 CTBs with `diff_cu_qp_delta_depth > 0` expose it.

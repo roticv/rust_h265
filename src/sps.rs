@@ -330,7 +330,8 @@ pub struct Sps {
     pub separate_colour_plane_flag: bool,
     pub pic_width_in_luma_samples: u32,
     pub pic_height_in_luma_samples: u32,
-    /// Conformance window crop offsets (in chroma sample units for 4:2:0).
+    /// Conformance window crop offsets, in units of `SubWidthC` /
+    /// `SubHeightC` luma samples (2 for 4:2:0, 1 for monochrome and 4:4:4).
     pub conf_win_left_offset: u32,
     pub conf_win_right_offset: u32,
     pub conf_win_top_offset: u32,
@@ -480,7 +481,8 @@ impl Sps {
 
 /// Reject a conformance window that does not fit inside the coded picture.
 /// Offsets are in chroma sample units, so they scale by `SubWidthC` /
-/// `SubHeightC` (2 for 4:2:0, 1 for 4:4:4) to reach luma samples.
+/// `SubHeightC` (2 for 4:2:0, 1 for monochrome and 4:4:4) to reach luma
+/// samples.
 #[allow(clippy::too_many_arguments)]
 fn validate_conformance_window(
     width: u32,
@@ -745,19 +747,16 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps, DecodeError> {
     if chroma_format_idc == 3 {
         separate_colour_plane_flag = r.read_bit()? == 1;
     }
-    // Supported ChromaArrayTypes: 4:2:0 (1) and 4:4:4 (3). 4:2:2 (2) and
-    // monochrome (0, including 4:4:4 with separate colour planes) are not yet
-    // wired through the reconstruction pipeline. The SPS parse stays in sync
-    // regardless. See the chroma-geometry helpers on `Sps`.
-    let chroma_array_type = if separate_colour_plane_flag {
-        0
-    } else {
-        chroma_format_idc
-    };
-    if chroma_array_type != 1 && chroma_array_type != 3 {
-        return Err(DecodeError::Unsupported(
-            "only 4:2:0 and 4:4:4 chroma formats supported",
-        ));
+    // Supported formats: monochrome (0), 4:2:0 (1) and 4:4:4 (3). 4:2:2 (2)
+    // is not wired through the reconstruction pipeline, and 4:4:4 with
+    // separate colour planes would need three monochrome pictures decoded
+    // into one frame (`colour_plane_id`). See the chroma-geometry helpers on
+    // `Sps`.
+    if separate_colour_plane_flag {
+        return Err(DecodeError::Unsupported("separate colour planes"));
+    }
+    if chroma_format_idc == 2 {
+        return Err(DecodeError::Unsupported("4:2:2 chroma format"));
     }
 
     let pic_width_in_luma_samples = r.read_ue()?;
@@ -786,9 +785,8 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps, DecodeError> {
         conf_win_right_offset = r.read_ue()?;
         conf_win_top_offset = r.read_ue()?;
         conf_win_bottom_offset = r.read_ue()?;
-        // Supported ChromaArrayTypes are 1 (4:2:0, SubWidthC = SubHeightC = 2)
-        // and 3 (4:4:4, both 1).
-        let (sub_w, sub_h) = if chroma_array_type == 1 {
+        // SubWidthC = SubHeightC = 2 for 4:2:0, 1 for monochrome and 4:4:4.
+        let (sub_w, sub_h) = if chroma_format_idc == 1 {
             (2, 2)
         } else {
             (1, 1)
@@ -806,7 +804,13 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps, DecodeError> {
     }
 
     let bit_depth_luma_minus8 = r.read_ue()?;
-    let bit_depth_chroma_minus8 = r.read_ue()?;
+    let mut bit_depth_chroma_minus8 = r.read_ue()?;
+    if chroma_format_idc == 0 {
+        // Not used by the decoding process of a monochrome picture
+        // (7.4.3.2.1): follow luma, so that the value neither selects the
+        // sample type nor rejects the stream.
+        bit_depth_chroma_minus8 = bit_depth_luma_minus8;
+    }
     // Up to 12 bits are implemented. Deeper samples need extended
     // precision arithmetic (motion compensation shifts of 14 - BitDepth
     // would go negative), which this decoder does not do.
@@ -935,7 +939,10 @@ pub fn parse_sps(rbsp: &[u8]) -> Result<Sps, DecodeError> {
     ) = if pcm_enabled_flag {
         // Spec 7.3.2.2 + 7.4.3.2.1.
         let pcm_bd_luma = (r.read_bits(4)? + 1) as u8;
-        let pcm_bd_chroma = (r.read_bits(4)? + 1) as u8;
+        let mut pcm_bd_chroma = (r.read_bits(4)? + 1) as u8;
+        if chroma_format_idc == 0 {
+            pcm_bd_chroma = pcm_bd_luma; // not used, like bit_depth_chroma
+        }
         if pcm_bd_luma > bit_depth_luma || pcm_bd_chroma > bit_depth_chroma {
             return Err(DecodeError::InvalidSyntax(
                 "pcm_sample_bit_depth exceeds bit depth",

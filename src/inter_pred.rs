@@ -886,6 +886,8 @@ pub fn motion_compensation_pu<P: Pixel>(
     // (half-size chroma blocks), 0 for 4:4:4 (chroma matches luma).
     let csw = state.chroma_shift_w;
     let csh = state.chroma_shift_h;
+    // Monochrome pictures have no chroma planes to predict.
+    let has_chroma = state.chroma_array_type != 0;
     let w_c = w >> csw;
     let h_c = h >> csh;
     let x0_c = (x0 >> csw) as i32;
@@ -939,45 +941,47 @@ pub fn motion_compensation_pu<P: Pixel>(
                 &mut tmp[..],
                 &mut edge[..],
             );
-            let rw_c = (ref_pic_l0.width >> csw) as i32;
-            let rh_c = (ref_pic_l0.height >> csh) as i32;
-            let rs_c = ref_pic_l0.uv_stride;
-            let mv_x_c = chroma_mv(mvf.mv[0].x, csw);
-            let mv_y_c = chroma_mv(mvf.mv[0].y, csh);
-            mc_chroma_i16::<P>(
-                pred_l0_u,
-                w_c,
-                ref_plane::<P>(ref_pic_l0, 1, ref_rows(y0, h, mvf.mv[0].y)),
-                rs_c,
-                rw_c,
-                rh_c,
-                x0_c,
-                y0_c,
-                w_c,
-                h_c,
-                mv_x_c,
-                mv_y_c,
-                bit_depth_c,
-                &mut tmp[..],
-                &mut edge[..],
-            );
-            mc_chroma_i16::<P>(
-                pred_l0_v,
-                w_c,
-                ref_plane::<P>(ref_pic_l0, 2, ref_rows(y0, h, mvf.mv[0].y)),
-                rs_c,
-                rw_c,
-                rh_c,
-                x0_c,
-                y0_c,
-                w_c,
-                h_c,
-                mv_x_c,
-                mv_y_c,
-                bit_depth_c,
-                &mut tmp[..],
-                &mut edge[..],
-            );
+            if has_chroma {
+                let rw_c = (ref_pic_l0.width >> csw) as i32;
+                let rh_c = (ref_pic_l0.height >> csh) as i32;
+                let rs_c = ref_pic_l0.uv_stride;
+                let mv_x_c = chroma_mv(mvf.mv[0].x, csw);
+                let mv_y_c = chroma_mv(mvf.mv[0].y, csh);
+                mc_chroma_i16::<P>(
+                    pred_l0_u,
+                    w_c,
+                    ref_plane::<P>(ref_pic_l0, 1, ref_rows(y0, h, mvf.mv[0].y)),
+                    rs_c,
+                    rw_c,
+                    rh_c,
+                    x0_c,
+                    y0_c,
+                    w_c,
+                    h_c,
+                    mv_x_c,
+                    mv_y_c,
+                    bit_depth_c,
+                    &mut tmp[..],
+                    &mut edge[..],
+                );
+                mc_chroma_i16::<P>(
+                    pred_l0_v,
+                    w_c,
+                    ref_plane::<P>(ref_pic_l0, 2, ref_rows(y0, h, mvf.mv[0].y)),
+                    rs_c,
+                    rw_c,
+                    rh_c,
+                    x0_c,
+                    y0_c,
+                    w_c,
+                    h_c,
+                    mv_x_c,
+                    mv_y_c,
+                    bit_depth_c,
+                    &mut tmp[..],
+                    &mut edge[..],
+                );
+            }
         }
 
         // L1
@@ -1007,45 +1011,47 @@ pub fn motion_compensation_pu<P: Pixel>(
                 &mut tmp[..],
                 &mut edge[..],
             );
-            let rw_c = (ref_pic_l1.width >> csw) as i32;
-            let rh_c = (ref_pic_l1.height >> csh) as i32;
-            let rs_c = ref_pic_l1.uv_stride;
-            let mv_x_c = chroma_mv(mvf.mv[1].x, csw);
-            let mv_y_c = chroma_mv(mvf.mv[1].y, csh);
-            mc_chroma_i16::<P>(
-                pred_l1_u,
-                w_c,
-                ref_plane::<P>(ref_pic_l1, 1, ref_rows(y0, h, mvf.mv[1].y)),
-                rs_c,
-                rw_c,
-                rh_c,
-                x0_c,
-                y0_c,
-                w_c,
-                h_c,
-                mv_x_c,
-                mv_y_c,
-                bit_depth_c,
-                &mut tmp[..],
-                &mut edge[..],
-            );
-            mc_chroma_i16::<P>(
-                pred_l1_v,
-                w_c,
-                ref_plane::<P>(ref_pic_l1, 2, ref_rows(y0, h, mvf.mv[1].y)),
-                rs_c,
-                rw_c,
-                rh_c,
-                x0_c,
-                y0_c,
-                w_c,
-                h_c,
-                mv_x_c,
-                mv_y_c,
-                bit_depth_c,
-                &mut tmp[..],
-                &mut edge[..],
-            );
+            if has_chroma {
+                let rw_c = (ref_pic_l1.width >> csw) as i32;
+                let rh_c = (ref_pic_l1.height >> csh) as i32;
+                let rs_c = ref_pic_l1.uv_stride;
+                let mv_x_c = chroma_mv(mvf.mv[1].x, csw);
+                let mv_y_c = chroma_mv(mvf.mv[1].y, csh);
+                mc_chroma_i16::<P>(
+                    pred_l1_u,
+                    w_c,
+                    ref_plane::<P>(ref_pic_l1, 1, ref_rows(y0, h, mvf.mv[1].y)),
+                    rs_c,
+                    rw_c,
+                    rh_c,
+                    x0_c,
+                    y0_c,
+                    w_c,
+                    h_c,
+                    mv_x_c,
+                    mv_y_c,
+                    bit_depth_c,
+                    &mut tmp[..],
+                    &mut edge[..],
+                );
+                mc_chroma_i16::<P>(
+                    pred_l1_v,
+                    w_c,
+                    ref_plane::<P>(ref_pic_l1, 2, ref_rows(y0, h, mvf.mv[1].y)),
+                    rs_c,
+                    rw_c,
+                    rh_c,
+                    x0_c,
+                    y0_c,
+                    w_c,
+                    h_c,
+                    mv_x_c,
+                    mv_y_c,
+                    bit_depth_c,
+                    &mut tmp[..],
+                    &mut edge[..],
+                );
+            }
         }
 
         // Combine in i32: (L0 + L1 + bipred_offset) >> bipred_shift, then clip.
@@ -1120,26 +1126,28 @@ pub fn motion_compensation_pu<P: Pixel>(
             w,
             h,
         );
-        bi(
-            &mut state.u_plane,
-            1,
-            c_off,
-            uv_stride,
-            pred_l0_u,
-            pred_l1_u,
-            w_c,
-            h_c,
-        );
-        bi(
-            &mut state.v_plane,
-            2,
-            c_off,
-            uv_stride,
-            pred_l0_v,
-            pred_l1_v,
-            w_c,
-            h_c,
-        );
+        if has_chroma {
+            bi(
+                &mut state.u_plane,
+                1,
+                c_off,
+                uv_stride,
+                pred_l0_u,
+                pred_l1_u,
+                w_c,
+                h_c,
+            );
+            bi(
+                &mut state.v_plane,
+                2,
+                c_off,
+                uv_stride,
+                pred_l0_v,
+                pred_l1_v,
+                w_c,
+                h_c,
+            );
+        }
     } else {
         // Uni-prediction: write directly into the picture planes.
         let (ref_list, mv, ref_idx, use_l0) = if is_l0 {
@@ -1166,8 +1174,6 @@ pub fn motion_compensation_pu<P: Pixel>(
             // (through `with_block`, which a wavefront worker needs).
             let row_exact = state.row_exact;
             let ref_y = ref_plane::<P>(ref_list, 0, ref_rows(y0, h, mv.y));
-            let ref_u = ref_plane::<P>(ref_list, 1, ref_rows(y0, h, mv.y));
-            let ref_v = ref_plane::<P>(ref_list, 2, ref_rows(y0, h, mv.y));
             let y_off = (y0 as usize) * y_stride + (x0 as usize);
             crate::cu_tree::with_block(
                 &mut state.y_plane,
@@ -1197,6 +1203,11 @@ pub fn motion_compensation_pu<P: Pixel>(
                 },
             );
 
+            if !has_chroma {
+                return;
+            }
+            let ref_u = ref_plane::<P>(ref_list, 1, ref_rows(y0, h, mv.y));
+            let ref_v = ref_plane::<P>(ref_list, 2, ref_rows(y0, h, mv.y));
             let ref_w_c = (ref_list.width >> csw) as i32;
             let ref_h_c = (ref_list.height >> csh) as i32;
             let ref_uv_stride = ref_list.uv_stride;
@@ -1335,6 +1346,9 @@ pub fn motion_compensation_pu<P: Pixel>(
             );
 
             // Chroma: similar weighted path.
+            if !has_chroma {
+                return;
+            }
             let ref_w_c = (ref_list.width >> csw) as i32;
             let ref_h_c = (ref_list.height >> csh) as i32;
             let ref_uv_stride = ref_list.uv_stride;

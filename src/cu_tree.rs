@@ -802,7 +802,16 @@ impl<P: Pixel> PictureState<P> {
         let chroma_shift_w = if sps.sub_width_c() == 2 { 1 } else { 0 };
         let chroma_shift_h = if sps.sub_height_c() == 2 { 1 } else { 0 };
         let y_stride = w_aligned as usize;
-        let uv_stride = (w_aligned >> chroma_shift_w) as usize;
+        // Monochrome pictures have empty chroma planes with stride 0, so
+        // code cutting all three planes into rows finds nothing in them.
+        let (uv_stride, uv_len) = if chroma_array_type == 0 {
+            (0, 0)
+        } else {
+            (
+                (w_aligned >> chroma_shift_w) as usize,
+                ((w_aligned >> chroma_shift_w) * (h_aligned >> chroma_shift_h)) as usize,
+            )
+        };
         Self {
             width: w,
             height: h,
@@ -824,14 +833,8 @@ impl<P: Pixel> PictureState<P> {
                 INTRA_DC,
             ),
             y_plane: plane_buf(y_old, (w_aligned * h_aligned) as usize),
-            u_plane: plane_buf(
-                u_old,
-                ((w_aligned >> chroma_shift_w) * (h_aligned >> chroma_shift_h)) as usize,
-            ),
-            v_plane: plane_buf(
-                v_old,
-                ((w_aligned >> chroma_shift_w) * (h_aligned >> chroma_shift_h)) as usize,
-            ),
+            u_plane: plane_buf(u_old, uv_len),
+            v_plane: plane_buf(v_old, uv_len),
             y_stride,
             uv_stride,
             chroma_array_type,
@@ -3506,7 +3509,8 @@ fn mark_no_filter<P: Pixel>(state: &mut PictureState<P>, x0: u32, y0: u32, log2_
 ///   + 2 * (cb_size/SubWidthC) * (cb_size/SubHeightC) * pcm_bit_depth_chroma
 /// ```
 ///
-/// and the CABAC engine is reinitialized at the next byte boundary afterwards.
+/// (without the chroma term for monochrome), and the CABAC
+/// engine is reinitialized at the next byte boundary afterwards.
 ///
 /// Samples are stored scaled by `1 << (BitDepth - PcmBitDepth)` — i.e. the
 /// reconstructed picture's bit depth may be larger than the PCM sample bit
@@ -3533,9 +3537,15 @@ fn decode_pcm_block<P: Pixel>(
 
     // Total payload length in bits (spec 7.3.8.6). The chroma block is
     // `cb_size / SubWidthC` × `cb_size / SubHeightC`: half-size for 4:2:0,
-    // full-size for 4:4:4.
-    let cb_chroma_w = cb_size >> state.chroma_shift_w;
-    let cb_chroma_h = cb_size >> state.chroma_shift_h;
+    // full-size for 4:4:4, absent for monochrome.
+    let (cb_chroma_w, cb_chroma_h) = if state.chroma_array_type == 0 {
+        (0, 0)
+    } else {
+        (
+            cb_size >> state.chroma_shift_w,
+            cb_size >> state.chroma_shift_h,
+        )
+    };
     let length_bits = cb_size * cb_size * pcm_bd_luma as usize
         + 2 * cb_chroma_w * cb_chroma_h * pcm_bd_chroma as usize;
     let length_bytes = length_bits.div_ceil(8);
@@ -5146,7 +5156,7 @@ fn pick_scan_order(log2_trafo_size: u8, intra_pred_mode: u8) -> ScanOrder {
 }
 
 /// Decode all intra prediction modes for a CU's PUs and write them into
-/// `tab_ipm`. Mirrors FFmpeg `intra_prediction_unit` for chroma_format_idc=1.
+/// `tab_ipm`. Mirrors FFmpeg `intra_prediction_unit`.
 fn decode_intra_mode_signaling<P: Pixel>(
     cabac: &mut CabacReader,
     contexts: &mut CabacContexts,
@@ -5200,10 +5210,11 @@ fn decode_intra_mode_signaling<P: Pixel>(
     //    4:4:4 (ChromaArrayType==3) with PART_NxN, where each of the four PUs
     //    carries its own value (spec 7.3.8.5). Each value resolves to a
     //    luma-space mode via the DM rule against its co-located luma PU.
-    let n_chroma = if state.chroma_array_type == 3 && split {
-        n_pus
-    } else {
-        1
+    //    Monochrome has none.
+    let n_chroma = match state.chroma_array_type {
+        0 => 0,
+        3 if split => n_pus,
+        _ => 1,
     };
     let mut chroma_modes = [INTRA_DC; 4];
     for (k, slot) in chroma_modes.iter_mut().enumerate().take(n_chroma) {
@@ -5230,7 +5241,7 @@ fn decode_intra_mode_signaling<P: Pixel>(
     if n_chroma == 1 {
         write_chroma_pred_mode(state, x0, y0, cb_size, chroma_modes[0]);
     } else {
-        for (k, &mode) in chroma_modes.iter().enumerate().take(n_pus) {
+        for (k, &mode) in chroma_modes.iter().enumerate().take(n_chroma) {
             let pj = (k % side) as u32;
             let pi = (k / side) as u32;
             write_chroma_pred_mode(state, x0 + pb_size * pj, y0 + pb_size * pi, pb_size, mode);

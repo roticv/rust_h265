@@ -18,11 +18,11 @@ A pure Rust H.265 / HEVC video decoder.
 >   default).
 > - **Robustness:** damaged or missing slices cost the affected pictures, not
 >   the rest of the stream. Fuzzed.
-> - **Range extensions:** every range-extension coding tool, in 4:2:0 and
->   4:4:4 up to 12 bits. Passes the 34 JCT-VC-RExt conformance vectors in
+> - **Range extensions:** every range-extension coding tool, in monochrome,
+>   4:2:0 and 4:4:4 up to 12 bits. Passes the 36 JCT-VC-RExt conformance vectors in
 >   those formats, including extended precision and CABAC bypass
 >   alignment, which FFmpeg does not implement.
-> - **Not supported:** 4:2:2, monochrome, bit depths above 12, and screen
+> - **Not supported:** 4:2:2, bit depths above 12, and screen
 >   content coding. These streams are rejected with
 >   `DecodeError::Unsupported` rather than decoded wrongly.
 > - **Threads:** `Decoder::with_threads(n)`: frame threading (pictures
@@ -44,7 +44,7 @@ A pure Rust H.264 decoder ([`rust_h264`](https://github.com/roticv/rust_h264)) a
 - **Streaming:** `Decoder::decode_nal(&NalUnit) -> Result<Option<Frame>, DecodeError>` plus `flush()`. NAL units are fed incrementally. Use **display order**, `Decoder::new().with_display_order()` with `next_output()`, unless you need decoding order, which is the default for compatibility (see [frame ordering](#important-frame-ordering)).
 - **Performance:** The decoder aims to be fast, with FFmpeg's software HEVC decoder as the target benchmark. Against single-threaded FFmpeg on real 1080p content: about 1.5–1.6× slower on 8-bit and 1.3–1.5× faster on 10-bit (see [`BENCHMARK.md`](BENCHMARK.md)). Motion compensation, SAO and the inverse transform are compiler-vectorised; there are no hand-written NEON / SSE kernels yet.
 - **Multi-bit-depth:** 8-bit and 10-bit (Main / Main 10 profile) via a generic `Pixel` trait. 12-bit decodes (the 12-bit range-extensions conformance vectors pass); deeper streams are rejected with `DecodeError::Unsupported`. Pixel planes are `PixelData::U8(Vec<u8>)` or `PixelData::U16(Vec<u16>)` — check `frame.bit_depth` to determine which.
-- **Chroma formats:** 4:2:0 and 4:4:4, intra and inter. Check `frame.chroma_format_idc` (1 = 4:2:0, 3 = 4:4:4) to size the `u`/`v` planes: half width and height for 4:2:0, full size for 4:4:4. 4:2:2 and monochrome streams are rejected with `DecodeError::Unsupported`.
+- **Chroma formats:** monochrome (4:0:0), 4:2:0 and 4:4:4, intra and inter. Check `frame.chroma_format_idc` (0 = monochrome, 1 = 4:2:0, 3 = 4:4:4) to size the `u`/`v` planes: empty for monochrome, half width and height for 4:2:0, full size for 4:4:4. 4:2:2 streams are rejected with `DecodeError::Unsupported`.
 - **Range extensions:** all range-extension coding tools are implemented: cross-component prediction, implicit and explicit RDPCM, transform-skip rotation and contexts, transform skip up to 32×32, extended precision processing, persistent Rice adaptation, CABAC bypass alignment, chroma QP offset lists, SAO offset scaling, disabled intra smoothing and high-precision weighted-prediction offsets, plus WPP combined with tiles. Screen content coding is rejected with `DecodeError::Unsupported`.
 - **Resource limits:** `Decoder::new()` rejects any SPS whose picture exceeds 35,651,584 luma samples (the Level 6.2 maximum) or an estimated 512 MB of per-picture state, returning `DecodeError::ResourceLimit`. Use `Decoder::with_limits(DecodeLimits { .. })` to change either bound.
 - **Pure Rust, `unsafe` in one module.** Multithreaded decoding needs threads reading parts of picture tables another thread is writing, which safe Rust cannot express; `src/shared.rs` (one small module) implements those shared tables, read by one thread while another writes other parts of them (wavefront rows, and pictures referenced while they decode). Its rules are documented there, every table access is checked against them in test builds, and the rest of the crate is safe Rust. Any future SIMD code will follow the same pattern.
@@ -73,7 +73,7 @@ for nal in parse_annex_b(&h265_data) {
         //   frame.y, frame.u, frame.v  — PixelData (U8 or U16)
         //   frame.width, frame.height  — luma dimensions
         //   frame.bit_depth            — 8, 10 or 12
-        //   frame.chroma_format_idc    — 1 = 4:2:0, 3 = 4:4:4
+        //   frame.chroma_format_idc    — 0 = monochrome, 1 = 4:2:0, 3 = 4:4:4
         //   frame.pic_order_cnt        — display order index
         //
         // Access pixels:
@@ -221,8 +221,8 @@ and 10-bit and requires `ffmpeg` and `x265` on `$PATH`.
 JCT-VC conformance bitstreams (using the suite definitions from
 [Fluster](https://github.com/fluendo/fluster)) and compares the MD5 of the
 decoded output with the expected value. JCT-VC HEVC_v1 passes 147 / 147.
-JCT-VC-RExt passes the 34 vectors in the supported formats (4:2:0 and
-4:4:4, up to 12 bits); the other 15 are 4:2:2, monochrome or 16-bit and are
+JCT-VC-RExt passes the 36 vectors in the supported formats (monochrome,
+4:2:0 and 4:4:4, up to 12 bits); the other 13 are 4:2:2 or 16-bit and are
 rejected as unsupported.
 
 ### Fuzzing

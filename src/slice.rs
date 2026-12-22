@@ -414,8 +414,9 @@ pub fn parse_slice_segment_header(
 
         if sps.sample_adaptive_offset_enabled_flag {
             slice_sao_luma_flag = r.read_bit()? == 1;
-            // For 4:2:0 there's also a chroma SAO flag.
-            slice_sao_chroma_flag = r.read_bit()? == 1;
+            if sps.chroma_array_type() != 0 {
+                slice_sao_chroma_flag = r.read_bit()? == 1;
+            }
         }
 
         // Phase 3d-1: P/B-slice inter section (only parsing, no decoding).

@@ -38,10 +38,10 @@ macro_rules! fixtures {
 }
 
 /// Small fixtures covering the coding tools: inter P / B, weighted
-/// prediction, 10 / 12-bit, 4:4:4, PCM, transform skip, lossless, sign
+/// prediction, 10 / 12-bit, 4:4:4, 4:0:0, PCM, transform skip, lossless, sign
 /// hiding, scaling lists, AMP / 4x4 inter, delta QP groups, tiles, WPP,
 /// dependent slices, multiple slices, CRA / RASL and the RExt tools.
-static FIXTURES: [&[u8]; 28] = fixtures![
+static FIXTURES: [&[u8]; 31] = fixtures![
     "inter_b.h265",
     "tu_inter4x4_motion.h265",
     "inter420_100x68.h265",
@@ -70,6 +70,9 @@ static FIXTURES: [&[u8]; 28] = fixtures![
     "rext_ts32_12bit_hm_444_12bit_96x64.h265",
     "rext_chroma_qp_adj_dep_hm_444_96x64.h265",
     "rext_lossless_rot_rdpcm_hm_444_96x64.h265",
+    "mono_x265_100x68.h265",
+    "mono_pcm_hm_104x72.h265",
+    "mono_wpp_slices_hm_104x72.h265",
 ];
 
 fuzz_target!(|data: &[u8]| {

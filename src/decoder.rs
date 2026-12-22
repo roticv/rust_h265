@@ -37,10 +37,10 @@ use crate::sps::{ShortTermRps, Sps, parse_sps};
 type RefPicLists = (Vec<Arc<DecodedPicture>>, Vec<Arc<DecodedPicture>>);
 use crate::vps::{Vps, parse_vps};
 
-/// A reconstructed video frame in YUV420 planar layout.
+/// A reconstructed video frame in planar layout.
 ///
-/// Plane lengths are `width * height` for luma and `(width/2) * (height/2)`
-/// for each chroma plane. `pic_order_cnt` is the full (signed) POC
+/// The luma plane holds `width * height` samples; the size of the chroma
+/// planes depends on `chroma_format_idc` (empty for monochrome). `pic_order_cnt` is the full (signed) POC
 /// computed per spec 8.3.1 — 0 for IDR pictures, and the MSB-extended LSB
 /// for non-IDR pictures.
 ///
@@ -56,7 +56,7 @@ pub struct Frame {
     /// Luma plane, `width * height` samples in raster order.
     pub y: PixelData,
     /// Cb plane. Half the luma width and height for 4:2:0, full size for
-    /// 4:4:4 (see `chroma_format_idc`).
+    /// 4:4:4, empty for monochrome (see `chroma_format_idc`).
     pub u: PixelData,
     /// Cr plane, the same size as `u`.
     pub v: PixelData,
@@ -71,7 +71,8 @@ pub struct Frame {
     /// normally have the same depth; a stream may code them at a different
     /// one (BitDepthC), and they are stored at that depth.
     pub bit_depth: u8,
-    /// `chroma_format_idc`: 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4. Determines the
+    /// `chroma_format_idc`: 0 = monochrome (4:0:0, `u` and `v` are empty),
+    /// 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4. Determines the
     /// dimensions of the `u`/`v` planes relative to `width`/`height`
     /// (`SubWidthC`/`SubHeightC`, spec table 6-1).
     pub chroma_format_idc: u32,
@@ -1165,8 +1166,11 @@ fn crop_frame<P: Pixel>(
                 .ok_or(DecodeError::InvalidSyntax("invalid luma crop range"))?,
         );
     }
-    let cw_c = cw >> state.chroma_shift_w;
-    let ch_c = ch >> state.chroma_shift_h;
+    let (cw_c, ch_c) = if chroma_format_idc == 0 {
+        (0, 0)
+    } else {
+        (cw >> state.chroma_shift_w, ch >> state.chroma_shift_h)
+    };
     let chroma_left = usize::try_from(left_offset)
         .map_err(|_| DecodeError::InvalidSyntax("invalid chroma crop offset"))?;
     let chroma_top = usize::try_from(top_offset)
@@ -1334,9 +1338,11 @@ impl Decoder {
             "picture memory estimate overflow",
         ))?;
         let pixel_bytes = if sps.needs_u16_samples() { 2 } else { 1 };
+        // At most three full-size planes (4:4:4); one for monochrome.
+        let planes = if sps.chroma_array_type() == 0 { 1 } else { 3 };
         let plane_bytes =
             aligned_pixels
-                .checked_mul(3 * pixel_bytes)
+                .checked_mul(planes * pixel_bytes)
                 .ok_or(DecodeError::ResourceLimit(
                     "picture memory estimate overflow",
                 ))?;
@@ -5475,6 +5481,7 @@ mod tests {
     fn threaded_decode_small() {
         for (name, pictures) in [
             ("rext_rice_wpp_hm_444_96x64.h265", 2),
+            ("mono_wpp_slices_hm_104x72.h265", 2),
             ("bframes3_128x128.h265", 3),
         ] {
             let data = read_fixture(name);
@@ -5509,6 +5516,7 @@ mod tests {
             "wpp_ctu16.h265",
             "ctu64_wpp.h265",
             "rext_rice_wpp_hm_444_96x64.h265",
+            "mono_wpp_slices_hm_104x72.h265",
         ] {
             let data = read_fixture(name);
             let clean = parse_annex_b(&data);
@@ -6109,6 +6117,100 @@ mod tests {
             hash, expected,
             "444 inter 10-bit hash mismatch:\n  got: {hash}\n  exp: {expected}"
         );
+    }
+
+    /// Monochrome (4:0:0) streams, byte-exact against FFmpeg (`gray`,
+    /// `gray10le`, `gray12le`) and, for the HM ones, HM's reconstruction.
+    /// The chroma planes are empty, so the hashes cover luma only.
+    ///
+    /// Fixtures, from FFmpeg's `testsrc2` converted to `gray*`:
+    ///
+    /// - mono*_x265_100x68: 10 frames with a fade-in, libx265 `keyint=10:
+    ///   bframes=2:b-adapt=0:weightp=1:weightb=1:scenecut=0:ctu=32:
+    ///   min-cu-size=8`: weighted uni- and bi-prediction (a weight table
+    ///   without chroma), conformance window, reference stride != width.
+    /// - mono_pcm / mono_lossless / mono_wpp_slices: HM `TAppEncoder`,
+    ///   104x72, `encoder_lowdelay_P_main.cfg`, 5 frames, `Profile
+    ///   main_RExt`, `ChromaFormatIDC 400`, QP 27, plus `PCMEnabledFlag 1`,
+    ///   `PCMLog2MinSize 3`, QP 1 / `TransquantBypassEnable 1`,
+    ///   `CUTransquantBypassFlagForce 1` / 16x16 CTUs, `WaveFrontSynchro
+    ///   1`, a slice every 14 CTUs, `TransformSkip 1`.
+    /// - mono_tiles: kvazaar `--input-format P400 --tiles 3x2 --gop 0 -p 0
+    ///   -q 27`, 5 frames.
+    #[test]
+    fn test_decode_monochrome_byte_exact() {
+        for (name, frames, expected) in [
+            (
+                "mono_x265_100x68.h265",
+                10,
+                "089b49c45408c57ca95d31e82b954b00eb06d42d2e7a898e8fc0e32f42d874be",
+            ),
+            (
+                "mono_10bit_x265_100x68.h265",
+                10,
+                "4c4ce071f3f3a9c2568803e14d9b8275c10b091e46c932cbf3fe00fa63253e8c",
+            ),
+            (
+                "mono_12bit_x265_100x68.h265",
+                10,
+                "9a3652c3d038d546749b0fec4615917cbdafd7bfe2e5a497858239f2b5a1ff0f",
+            ),
+            (
+                "mono_pcm_hm_104x72.h265",
+                5,
+                "f5759f37b9d3971e15608c070b10fb214da9442e73b74e4c1884865084792fc8",
+            ),
+            (
+                "mono_lossless_hm_104x72.h265",
+                5,
+                "3842e9184bec8681c2e9b8e525528525ba1794d9282214414a40e4b294b7e8ec",
+            ),
+            (
+                "mono_wpp_slices_hm_104x72.h265",
+                5,
+                "4ad3702b595add0b7b0857ae5f54b6a4d520e94899022824cabb03a7032430c1",
+            ),
+            (
+                "mono_tiles_kvazaar_384x256.h265",
+                5,
+                "c1f1f5a4d47987d7737844bdbd69a14b649a8644eb8f1e8f955c7c7edc326372",
+            ),
+        ] {
+            assert_eq!(
+                decode_and_hash(name, frames),
+                expected,
+                "{name} hash mismatch"
+            );
+        }
+    }
+
+    /// A monochrome frame reports `chroma_format_idc` 0 and has empty
+    /// chroma planes, and switching between 4:2:0 and monochrome in one
+    /// stream (the picture pool then recycles buffers of the other format)
+    /// gives each part's own frames, with any thread count.
+    #[test]
+    fn test_monochrome_frames_and_format_switch() {
+        let mono = read_fixture("mono_x265_100x68.h265");
+        let yuv = read_fixture("inter420_100x68.h265");
+        for threads in [1, 3] {
+            let (_, mono_frames) = decode_with_threads(&parse_annex_b(&mono), threads);
+            let (_, yuv_frames) = decode_with_threads(&parse_annex_b(&yuv), threads);
+            let joined = [&yuv[..], &mono, &yuv, &mono].concat();
+            let (errors, frames) = decode_with_threads(&parse_annex_b(&joined), threads);
+            assert!(errors.is_empty(), "errors {errors:?}");
+            let expected = [&yuv_frames[..], &mono_frames, &yuv_frames, &mono_frames].concat();
+            assert!(frames == expected, "{threads} threads");
+        }
+
+        let mut dec = Decoder::new().with_display_order();
+        for nal in parse_annex_b(&mono) {
+            dec.decode_nal(&nal).unwrap();
+        }
+        let frame = dec.next_output().or_else(|| dec.flush()).unwrap();
+        assert_eq!(frame.chroma_format_idc, 0);
+        assert_eq!((frame.width, frame.height), (100, 68));
+        assert_eq!(frame.y.len(), 100 * 68);
+        assert!(frame.u.is_empty() && frame.v.is_empty());
     }
 
     /// 100×68 8-bit **4:2:0** inter with B-frames, CTU 32. The width is not

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Monochrome (4:0:0) streams, 8 to 12 bits, instead of rejecting them.
+  Their frames have `chroma_format_idc` 0 and empty `u` and `v` planes:
+  code that indexes the chroma planes must check for it.
+
 ## [0.4.1] - 2026-11-02
 
 ### Fixed
